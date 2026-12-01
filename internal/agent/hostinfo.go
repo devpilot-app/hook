@@ -62,11 +62,12 @@ func collectHostInfo() HostInfo {
 	return h
 }
 
-// privateIPv4Nets 判定「内网」的网段表:RFC1918 加 CGNAT 100.64/10——
-// Tailscale 等覆盖网格的地址常是手机到主机的唯一可路由路径,一并采纳。
+// privateIPv4Nets 判定「内网」的网段表:RFC1918。(曾包含 CGNAT 100.64/10——
+// 那是 Tailscale 覆盖网时代的痕迹,P2P 直连方案落地后移除:100.x 不再是
+// 任何可用路径,报出去只会误导路由。)
 var privateIPv4Nets = func() []*net.IPNet {
 	var out []*net.IPNet
-	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"} {
+	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
 		if _, n, err := net.ParseCIDR(cidr); err == nil {
 			out = append(out, n)
 		}

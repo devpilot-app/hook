@@ -16,6 +16,9 @@ import (
 // 默认值。
 const (
 	DefaultGatewayPort = 24543
+	// DefaultSSHPort 是本机 sshd 的默认端口（直连流管道的唯一转发目标）。
+	// macOS「远程登录」与 Linux openssh-server 的出厂默认。
+	DefaultSSHPort = 22
 	// DefaultApprovalTimeoutSeconds 对齐 wire 的默认等待窗(30 分钟):
 	// 审批「随时可批」,超时不消失而是转 Missed 留在收件箱。
 	// 用户已自定义 approval_timeout_seconds 的配置不受影响(Normalize 只填 ≤0)。
@@ -83,8 +86,15 @@ type Config struct {
 	// 置 true 回到「终端原生问答」行为。反向布尔：bool 零值语义天然兼容
 	// 旧配置文件（缺键 = 开）。
 	DisableAnswerQuestions bool     `json:"disable_answer_questions,omitempty"`
-	Agents                 []string `json:"agents"`
-	CreatedAt              int64    `json:"created_at"`
+	// SSHPort 是本机 sshd 的端口（P2P 直连流管道的唯一转发目标）。
+	// 缺省 22；非标部署（改过 sshd_config 的 Port）才需要写。
+	SSHPort int `json:"ssh_port,omitempty"`
+	// DisableDirect 关闭 P2P 直连引擎（缺省 false = 配对后自动启用）。
+	// 反向布尔：零值语义天然兼容旧配置文件（缺键 = 开）。直连只在已配对
+	// （relay 可用）时才有意义，未配对时引擎本就不启动。
+	DisableDirect bool `json:"disable_direct,omitempty"`
+	Agents        []string `json:"agents"`
+	CreatedAt     int64    `json:"created_at"`
 }
 
 // Default 返回一份可直接使用的默认配置。
@@ -133,6 +143,9 @@ func (c *Config) Normalize() error {
 	if c.ApprovalMode == "" {
 		c.ApprovalMode = d.ApprovalMode
 	}
+	if c.SSHPort == 0 {
+		c.SSHPort = d.SSHPort
+	}
 	if !ApprovalMode(c.ApprovalMode).Valid() {
 		return fmt.Errorf("config: unknown approval mode %q", c.ApprovalMode)
 	}
@@ -145,6 +158,10 @@ func (c *Config) Normalize() error {
 	// 端口必须落在一个安全范围内；0 表示随机端口，由 serve 写回。
 	if c.GatewayPort < 0 || c.GatewayPort > 65535 {
 		return fmt.Errorf("config: port out of range %d", c.GatewayPort)
+	}
+	// sshd 端口必须是 1-65535 的有效值（0 已在上方补默认 22）。
+	if c.SSHPort < 0 || c.SSHPort > 65535 {
+		return fmt.Errorf("config: ssh_port out of range %d", c.SSHPort)
 	}
 	return nil
 }

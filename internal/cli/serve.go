@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
@@ -17,6 +18,7 @@ import (
 	adapterspkg "github.com/devpilot-app/hook/internal/adapters"
 	"github.com/devpilot-app/hook/internal/agent"
 	"github.com/devpilot-app/hook/internal/config"
+	directengine "github.com/devpilot-app/hook/internal/direct"
 	"github.com/devpilot-app/hook/internal/event"
 	"github.com/devpilot-app/hook/internal/gateway"
 	"github.com/devpilot-app/hook/internal/queue"
@@ -69,6 +71,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	callsTTL := time.Duration(cfg.ApprovalTimeout)*time.Second + 10*time.Minute
 	adapters := adapterspkg.All()
 	adapters[wire.AgentOpenCode] = adapterspkg.OpenCode()
+	logger := slog.New(slog.NewTextHandler(stderr, nil))
 
 	// brew 升级只换二进制、不重跑 install:hooks 文件里旧的超时(300s)会
 	// 让 30 分钟等待窗失效。启动时幂等重写自愈;失败只警告,不阻塞 serve。
@@ -78,14 +81,30 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 
 	var publisher gateway.Publisher
 	var relay *relayclient.Client
+	// directEngine 是 P2P 直连引擎（Stage 3）：已配对且未显式关闭时启用。
+	// 生命周期：Start 挂在 ctx 上，进程退出经 ctx.Done/Stop 收敛。
+	var engine *directengine.Engine
 	if cfg.RelayURL != "" && cfg.DaemonCredential != "" {
-		relay, err = relayclient.New(relayclient.Config{
+		if !cfg.DisableDirect {
+			engine = directengine.NewEngine(directengine.Options{
+				DaemonID:        cfg.DaemonID,
+				SSHPort:         cfg.SSHPort,
+				Logger:          logger,
+				SSHFingerprints: agent.ReadSSHFingerprints,
+			})
+		}
+		relayCfg := relayclient.Config{
 			RelayURL:   cfg.RelayURL,
 			Credential: cfg.DaemonCredential,
 			DaemonID:   cfg.DaemonID,
 			WAL:        wal,
 			Registry:   reg,
-		})
+		}
+		if engine != nil {
+			relayCfg.OnP2PSignal = engine.HandleOffer
+			relayCfg.OnFeatures = engine.SetSTUNServers
+		}
+		relay, err = relayclient.New(relayCfg)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -112,7 +131,11 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 			if relay == nil {
 				return map[string]any{"relay_configured": false}
 			}
-			return map[string]any{"relay_configured": true, "relay": relay.Status()}
+			out := map[string]any{"relay_configured": true, "relay": relay.Status()}
+			if engine != nil {
+				out["direct"] = engine.Status()
+			}
+			return out
 		},
 	})
 	if err != nil {
@@ -124,6 +147,13 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 
 	go janitor(ctx, reg, gw, callsTTL)
+
+	if engine != nil {
+		if err := engine.Start(ctx); err != nil {
+			fmt.Fprintf(stderr, "warning: direct engine failed to start: %v\n", err)
+		}
+		defer engine.Stop()
+	}
 
 	errCh := make(chan error, 2)
 	go func() { errCh <- gw.ListenAndServe(ctx) }()

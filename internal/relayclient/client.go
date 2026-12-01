@@ -43,6 +43,12 @@ type Config struct {
 	Logger       *slog.Logger
 	PingInterval time.Duration
 	BackoffMin   time.Duration
+	// OnP2PSignal 收到手机的直连信令（offer）时的回调（serve 接线到直连
+	// 引擎）。nil = 信令静默丢弃。回调内不要阻塞——readLoop 串行分发。
+	OnP2PSignal func(wire.P2PSignal)
+	// OnFeatures 收到 hello_ack 的服务端能力位时的回调（serve 接线到直连
+	// 引擎，提取 "stun=<host:port>" 注入 STUN 保活）。nil = 忽略。
+	OnFeatures func([]string)
 	BackoffMax   time.Duration
 	Dialer       Dialer
 	Now          func() time.Time
@@ -68,6 +74,7 @@ type Client struct {
 	mu       sync.Mutex
 	status   Status
 	inFlight map[string]bool
+	conn     *websocket.Conn // 当前连接（runOnce 期间赋值；SendSignal 经它出站）
 }
 
 // New 校验配置并创建客户端。
@@ -180,6 +187,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 	if err := c.writeJSON(ctx, conn, hello); err != nil {
 		return err
 	}
+	c.setConn(conn)
 	c.markConnected()
 
 	connCtx, cancel := context.WithCancel(ctx)
@@ -191,6 +199,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 
 	err = <-errCh
 	cancel()
+	c.setConn(nil)
 	conn.CloseNow()
 	<-errCh
 
@@ -271,6 +280,13 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			c.handleAck(m)
 		case *wire.HelloAck:
 			c.log.Debug("relay acknowledged handshake")
+			if len(m.Features) > 0 && c.cfg.OnFeatures != nil {
+				c.cfg.OnFeatures(m.Features)
+			}
+		case *wire.P2PSignal:
+			if c.cfg.OnP2PSignal != nil {
+				c.cfg.OnP2PSignal(*m)
+			}
 		case *wire.Ping:
 			_ = c.writeJSON(ctx, conn, wire.Pong{
 				V: wire.Version, Kind: wire.KindPong, RefTime: m.TS, TS: c.cfg.Now().Unix(),
@@ -311,6 +327,28 @@ func (c *Client) handleAck(a *wire.Ack) {
 	case c.wake <- struct{}{}:
 	default:
 	}
+}
+
+// SendSignal 经当前 WSS 连接发出直连信令（hook→app 方向的 answer）。
+// 未连接时返回错误——answer 的重试由信令层（手机侧重试窗 + hook 常驻）
+// 兜底，这里不做排队（信令不可存，设计如此）。
+func (c *Client) SendSignal(sig wire.P2PSignal) error {
+	c.mu.Lock()
+	conn := c.conn
+	c.mu.Unlock()
+	if conn == nil {
+		return errors.New("relayclient: not connected")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
+	defer cancel()
+	return c.writeJSON(ctx, conn, sig)
+}
+
+// setConn / clearConn 维护当前连接引用（SendSignal 出站用）。
+func (c *Client) setConn(conn *websocket.Conn) {
+	c.mu.Lock()
+	c.conn = conn
+	c.mu.Unlock()
 }
 
 func (c *Client) writeJSON(ctx context.Context, conn *websocket.Conn, v any) error {

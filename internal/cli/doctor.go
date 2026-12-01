@@ -20,6 +20,23 @@ type checkResult struct {
 	Detail string `json:"detail,omitempty"`
 }
 
+// checkDirect 报告 P2P 直连（Stage 3）的静态配置与 sshd 指纹状态。
+// 运行时引擎状态走 /v1/status 的 extra.direct（网关在线时才有）。
+func checkDirect(cfg *config.Config) checkResult {
+	if cfg.DisableDirect {
+		return checkResult{"direct", "warn", "disabled (disable_direct=true in config.json)"}
+	}
+	if cfg.DaemonCredential == "" || cfg.RelayURL == "" {
+		return checkResult{"direct", "warn", "needs pairing — the signaling rides the relay channel"}
+	}
+	fps := agent.ReadSSHFingerprints()
+	if len(fps) == 0 {
+		return checkResult{"direct", "warn", "no sshd host keys in /etc/ssh — enable Remote Login once so host keys exist"}
+	}
+	return checkResult{"direct", "ok", fmt.Sprintf("ssh_port=%d fingerprints=%d first=%s…",
+		cfg.SSHPort, len(fps), fps[0][:16])}
+}
+
 func runDoctor(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -59,6 +76,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, checkClock(cfg))
 		checks = append(checks, checkGateway(cfg, paths))
 		checks = append(checks, checkRelayHealth(cfg))
+		checks = append(checks, checkDirect(cfg))
 	}
 
 	// 逐档案检查全部 hooks 型 agent(未安装只 warn 不 fail——缺席不破坏

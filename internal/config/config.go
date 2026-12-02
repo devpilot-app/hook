@@ -104,6 +104,7 @@ func Default() *Config {
 		ApprovalTimeout:   DefaultApprovalTimeoutSeconds,
 		ToolEventInterval: DefaultToolEventInterval,
 		ApprovalMode:      DefaultApprovalMode,
+		SSHPort:           DefaultSSHPort,
 		Agents:            []string{"claude", "codex"},
 		CreatedAt:         time.Now().Unix(),
 	}

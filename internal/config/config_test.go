@@ -105,3 +105,34 @@ func TestNormalizeRejectsBadMode(t *testing.T) {
 		t.Fatal("未知模式应报错")
 	}
 }
+
+// TestSSHPortDefault 直连管道目标的默认值钉子：缺键补 22；显式值保留；
+// 负值/越界拒绝。Stage 5 尖刺暴露过 Default() 漏字段导致引擎 ssh_port=0
+//（管道目标 127.0.0.1:0 永不可达）。
+func TestSSHPortDefault(t *testing.T) {
+	d := Default()
+	if d.SSHPort != 22 {
+		t.Fatalf("default ssh_port = %d, want 22", d.SSHPort)
+	}
+	custom := Default()
+	custom.SSHPort = 2222
+	if err := custom.Normalize(); err != nil {
+		t.Fatalf("normalize custom: %v", err)
+	}
+	if custom.SSHPort != 2222 {
+		t.Fatalf("custom ssh_port overwritten: %d", custom.SSHPort)
+	}
+	zero := Default()
+	zero.SSHPort = 0
+	if err := zero.Normalize(); err != nil {
+		t.Fatalf("normalize zero: %v", err)
+	}
+	if zero.SSHPort != 22 {
+		t.Fatalf("zero ssh_port should normalize to 22, got %d", zero.SSHPort)
+	}
+	neg := Default()
+	neg.SSHPort = -5
+	if err := neg.Normalize(); err == nil {
+		t.Fatal("negative ssh_port should be rejected")
+	}
+}

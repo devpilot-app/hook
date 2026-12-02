@@ -184,12 +184,20 @@ func (e *Engine) HandleOffer(sig wire.P2PSignal) {
 	}
 
 	// 异步互拨：hook 主动向手机候选发包（开 hook 侧 NAT 方向 + 与手机侧
-	// 的拨号交叉完成握手）。预算 8s，不阻塞信令循环。
+	// 的拨号交叉完成握手）。重试窗 = 窗口 TTL（30s）：打洞需要**双方拍窗
+	// 重叠**才有交叉流——单发 8s 的重叠概率太低（真机蜂窝格多次全灭实证，
+	// 尖刺时代的 45s/180s 双端重试窗才是成功形态）。每拍预算 8s，拍间 2s，
+	// 拍到窗口关闭为止。
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), dialBudget)
-		defer cancel()
-		if _, err := pkgdirect.Dial(ctx, h, target, dialBudget); err != nil {
-			e.log.Debug("direct: dial to phone failed (phone side may still connect)", "err", err)
+		deadline := time.Now().Add(windowTTL)
+		for time.Now().Before(deadline) {
+			ctx, cancel := context.WithTimeout(context.Background(), dialBudget)
+			if _, err := pkgdirect.Dial(ctx, h, target, dialBudget); err == nil {
+				cancel()
+				return // 交叉流建立，收工
+			}
+			cancel()
+			time.Sleep(2 * time.Second)
 		}
 	}()
 

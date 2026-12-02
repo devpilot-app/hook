@@ -110,6 +110,11 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		publisher = relay
+		// answer 出站线（引擎 HandleOffer 经此回 answer）——Stage 3 漏接，
+		// 真机首验实证 answer 静默丢弃（direct: no signal sender wired）
+		if engine != nil {
+			engine.SetSendSignal(relay.SendSignal)
+		}
 	}
 
 	timeout := time.Duration(cfg.ApprovalTimeout) * time.Second

@@ -115,6 +115,12 @@ func (e *Engine) Start(ctx context.Context) error {
 	return nil
 }
 
+// SetSendSignal 注入信令出口（serve 在 relayclient 构造后接线；
+// 引擎构造早于 relay 客户端，故用 setter 而非 Options）。
+func (e *Engine) SetSendSignal(f func(wire.P2PSignal) error) {
+	e.opts.SendSignal = f
+}
+
 // SetSTUNServers 注入 STUN 服务器（relayclient 从 hello_ack features 提取，
 // 首个 hello_ack 到达时调用）。重复调用以最新为准并重启保活循环。
 func (e *Engine) SetSTUNServers(servers []string) {

@@ -2,7 +2,7 @@
 // 公网映射探测、候选交换（信令载荷）与双方同时拨号、「直连流 → 本机 sshd」
 // 字节管道。
 //
-// 定位（Stage 0 尖刺定型，台账见 spike-direct/README.md）：
+// 定位（Stage 0 尖刺定型，台账见 Docs/direct-link-spike.md）：
 //   - 只承载 DevPilot 自己的 SSH 会话（手机 → 用户自己 Mac 的 sshd），
 //     不是 VPN、不是代理——hook 侧唯一的转发目标是本机回环的 sshd 端口；
 //   - 打洞 = 双方互拨（mutual dialing）+ SimultaneousConnect 仲裁，候选经

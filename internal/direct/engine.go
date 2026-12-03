@@ -176,6 +176,8 @@ func (e *Engine) HandleOffer(sig wire.P2PSignal) {
 	e.pruneLocked()
 	e.window[payload.PeerID] = e.opts.Now().Add(windowTTL)
 	e.mu.Unlock()
+	e.log.Info("direct: offer received, window opened", "peer", payload.PeerID,
+		"phone_candidates", len(payload.Addrs))
 
 	h := e.currentHost()
 	if h == nil {
@@ -190,13 +192,17 @@ func (e *Engine) HandleOffer(sig wire.P2PSignal) {
 	// 拍到窗口关闭为止。
 	go func() {
 		deadline := time.Now().Add(windowTTL)
+		beat := 0
 		for time.Now().Before(deadline) {
+			beat++
 			ctx, cancel := context.WithTimeout(context.Background(), dialBudget)
-			if _, err := pkgdirect.Dial(ctx, h, target, dialBudget); err == nil {
-				cancel()
+			_, err := pkgdirect.Dial(ctx, h, target, dialBudget)
+			cancel()
+			if err == nil {
+				e.log.Info("direct: mutual dial connected", "beat", beat)
 				return // 交叉流建立，收工
 			}
-			cancel()
+			e.log.Info("direct: dial beat failed", "beat", beat, "err", err)
 			time.Sleep(2 * time.Second)
 		}
 	}()

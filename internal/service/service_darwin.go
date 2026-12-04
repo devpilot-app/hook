@@ -69,6 +69,10 @@ func Status() (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
+// LingerHint 是 Linux 专属概念（logind linger），macOS 无此问题，
+// 恒返回空串；launchd 的 KeepAlive 已覆盖会话结束后的存活。
+func LingerHint() string { return "" }
+
 func currentUID() int { return os.Getuid() }
 
 // renderPlist 生成 LaunchAgent 内容。

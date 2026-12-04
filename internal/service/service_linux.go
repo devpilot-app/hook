@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -54,6 +55,22 @@ func Status() (string, error) {
 		return "not running (run service install)", nil
 	}
 	return string(out), nil
+}
+
+// LingerHint 返回 linger 未开启时的补救提示；已开启或 logind 不可用
+// （容器 / CI / 纯 chroot）返回空串。headless 服务器不开 linger 时，
+// SSH 会话一断 user manager 就被回收，Restart=always 也救不回来——
+// 这是 EC2 类机器「装完当时好、回头就 connection refused」的根因。
+func LingerHint() string {
+	out, err := exec.Command("loginctl", "show-user", strconv.Itoa(os.Getuid()),
+		"--property=Linger").Output()
+	if err != nil {
+		return ""
+	}
+	if strings.TrimSpace(string(out)) == "Linger=no" {
+		return "run `sudo loginctl enable-linger $USER` so the daemon survives logout (headless servers)"
+	}
+	return ""
 }
 
 // renderUnit 生成 systemd user unit 内容。

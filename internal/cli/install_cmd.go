@@ -8,7 +8,32 @@ import (
 
 	"github.com/devpilot-app/hook/internal/agent"
 	"github.com/devpilot-app/hook/internal/config"
+	"github.com/devpilot-app/hook/internal/service"
 )
+
+// 测试缝：install 会真实触碰 launchd / systemd，单测里替换成桩。
+var (
+	installService = service.Install
+	lingerHint     = service.LingerHint
+)
+
+// autoRegisterService 尽力注册开机自启（launchd agent / systemd user
+// unit）。App 配对卡片只教用户跑三条命令，`service install` 单独一步
+// 会被漏掉（EC2 实锤），所以收编进 install：
+//   - 成功：打一行确认；
+//   - 失败（容器 / CI 等无 systemd user 会话环境）：不算失败，只提示
+//     手动命令——`service install` 仍是逃生通道。
+func autoRegisterService(exe, dir string, stdout io.Writer) {
+	if err := installService(exe, dir); err != nil {
+		fmt.Fprintf(stdout,
+			"note: auto-start service not registered (%v) — run `devpilot-hook service install` later\n", err)
+		return
+	}
+	fmt.Fprintf(stdout, "registered auto-start service: %s\n", service.Path())
+	if hint := lingerHint(); hint != "" {
+		fmt.Fprintf(stdout, "note: %s\n", hint)
+	}
+}
 
 func runInstall(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
@@ -100,9 +125,9 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	autoRegisterService(exe, dir, stdout)
 	fmt.Fprintf(stdout, "state directory: %s\n", paths.Dir)
 	fmt.Fprintln(stdout, "next: devpilot-hook pair --relay https://<your relay host>")
-	fmt.Fprintln(stdout, "then: devpilot-hook service install")
 	return 0
 }
 

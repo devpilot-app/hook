@@ -56,8 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/devpilot-app/hook/main/install.sh |
 On Linux you can also grab `.deb` / `.rpm` / `.tar.gz` from Releases directly.
 
 ```bash
-devpilot-hook install            # writes Claude Code / Codex hooks (add --agent qwen,gemini,grok,cursor,copilot,opencode for the rest)
-devpilot-hook service install    # launchd / systemd user auto-start
+devpilot-hook install            # writes Claude Code / Codex hooks (add --agent qwen,gemini,grok,cursor,copilot,opencode for the rest) and registers launchd / systemd user auto-start (skipped with a hint in containers/CI; manual fallback: devpilot-hook service install)
 devpilot-hook pair               # defaults to the official hosted relay relay.devpilot.app; prints a QR code + pairing code in the terminal
 devpilot-hook pair --relay https://relay.example.com   # explicit relay for self-hosting (dual track)
 devpilot-hook doctor             # checks config, hooks, gateway, relay and queue

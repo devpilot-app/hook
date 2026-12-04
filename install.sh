@@ -90,7 +90,6 @@ esac
 cat <<EOF
 
 Next steps:
-  ${BIN} install            # write hooks config for the coding agents you use (see README: 8 agents supported)
-  ${BIN} service install    # set up auto-start service (launchd / systemd user)
+  ${BIN} install            # write hooks config and register the auto-start service (manual fallback: ${BIN} service install)
   ${BIN} pair --relay https://relay.example.com
 EOF

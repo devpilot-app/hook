@@ -74,7 +74,15 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 			checks = append(checks, checkResult{"pairing", "ok", "paired with " + cfg.RelayURL})
 		}
 		checks = append(checks, checkClock(cfg))
-		checks = append(checks, checkGateway(cfg, paths))
+		// 网关活着但 linger 未开（headless Linux 常见）：本次运行正常，
+		// SSH 一断守护进程就死——doctor 要把这句话说在用户断线之前。
+		gateway := checkGateway(cfg, paths)
+		checks = append(checks, gateway)
+		if gateway.Status == "ok" {
+			if hint := lingerHint(); hint != "" {
+				checks = append(checks, checkResult{"linger", "warn", hint})
+			}
+		}
 		checks = append(checks, checkRelayHealth(cfg))
 		checks = append(checks, checkDirect(cfg))
 	}
@@ -127,7 +135,8 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 func checkGateway(cfg *config.Config, paths config.Paths) checkResult {
 	token, err := os.ReadFile(paths.TokenPath())
 	if err != nil {
-		return checkResult{"gateway", "warn", "local token not found (daemon may not be running yet)"}
+		return checkResult{"gateway", "warn",
+			"local token not found (daemon may not be running yet) — start it: devpilot-hook service install"}
 	}
 	req, err := http.NewRequest(http.MethodGet, statusURL(cfg)+"/v1/status", nil)
 	if err != nil {
@@ -137,7 +146,8 @@ func checkGateway(cfg *config.Config, paths config.Paths) checkResult {
 	client := &http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return checkResult{"gateway", "warn", "not running or unreachable: " + err.Error()}
+		return checkResult{"gateway", "warn",
+			"not running or unreachable: " + err.Error() + " — start it: devpilot-hook service install"}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

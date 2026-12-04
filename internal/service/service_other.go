@@ -25,5 +25,8 @@ func Status() (string, error) {
 	return "", fmt.Errorf("service: auto-start not supported on platform %s", runtime.GOOS)
 }
 
+// LingerHint 是 Linux 专属概念（logind linger），其他平台恒返回空串。
+func LingerHint() string { return "" }
+
 // 其他平台不生成启动参数，保留引用以免被判定为未使用。
 var _ = serviceArgs

@@ -691,7 +691,19 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 }
 
 // enqueue 先落 WAL 再上行；上行失败不影响 hook 正确性，重连后补发。
+//
+// 遥测三类停报（2026-12-04 拍板）：session_started / tool_running /
+// tool_finished 全链路没有消费者（App 卡面与决策面整条忽略、APNs 不推），
+// 对账时代每次 GET /v1/pending 还会被白拉一遍。过滤在唯一出口（WAL 之前）：
+// 审批卡 approval_required、收场 approval_closed（终端已答对账的载体，I4）、
+// 完成卡 task_complete、会话收场 session_ended 照常上报；闸门模式的
+// PreToolUse 审批走 approval_required，不受影响。适配器层照常产出三类
+// （agent_test 钉着适配器语义），只断上行。
 func (s *Server) enqueue(ctx context.Context, env wire.Envelope) error {
+	switch env.Type {
+	case wire.EventSessionStarted, wire.EventToolRunning, wire.EventToolFinished:
+		return nil
+	}
 	if err := s.p.WAL.Put(env); err != nil {
 		return err
 	}

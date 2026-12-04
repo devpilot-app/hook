@@ -11,15 +11,15 @@ Two Go repos and one iOS app, one chain:
 | | DevPilot (iOS app) | **[devpilot-app/hook](https://github.com/devpilot-app/hook) (this repo)** | [devpilot-app/apns](https://github.com/devpilot-app/apns) |
 |---|---|---|---|
 | What it is | iOS app (Swift/SwiftUI) | **Go daemon on the dev machine** | Go relay on a cloud VPS |
-| Responsibility | Terminal/SSH, inbox UI, approval panel, Live Activity, APNs token registration | Hook adapters (8 agents), local gateway on 127.0.0.1:24543, event aggregation & rate limiting, offline buffering | WSS ingest, pairing routing table, APNs push, Live Activity remote-update forwarding |
-| Role in the chain | WSS client (app side): receives pushes, sends approval decisions upstream | WSS client (daemon side): sends events upstream, receives approval decisions | Hub: auth, routing, APNs |
+| Responsibility | Terminal/SSH, inbox UI, approval panel, Live Activity, APNs token registration | Hook adapters (8 agents), local gateway on 127.0.0.1:24543, event aggregation & rate limiting, offline buffering | REST ingest (events/decisions/signal) + WS ingest during transition, pairing routing table, APNs push, Live Activity remote-update forwarding |
+| Role in the chain | HTTP client (app side): polls `/v1/pending`, sends approval decisions via REST | HTTP client (daemon side, Stage 2a): batched event upload + long-poll wait | Router + queueing: auth, first-wins, APNs |
 | Code boundary | App-side integration (RelayChannel model, etc.) | The daemon itself; `pkg/wire` imported from `github.com/devpilot-app/apns` via go.mod | The whole relay + the **`pkg/wire` protocol type library (single source of truth for the wire protocol across all three ends)** |
 
 ```
 Claude Code / Codex / OpenCode events
   → hook daemon (this repo, local gateway 127.0.0.1:24543)
   → APNs relay (devpilot-app/apns, VPS: auth → routing table → channel selection)
-  → Apple APNs (HTTP/2) ── or ── direct push over the app's WSS connection
+  → Apple APNs (HTTP/2) ── or ── the app's foreground poll (`GET /v1/pending`)
   → iPhone (notification / Live Activity / inbox)
 Approval flows back: iPhone Allow/Deny → relay → daemon (this repo) → hook unblocks, agent continues
 ```
@@ -130,7 +130,7 @@ go test -race -tags=e2e ./test/e2e -v   # needs the sibling apns checkout (DEVPI
 make build                    # ./bin/devpilot-hook
 ```
 
-E2E coverage: a real `hook` subprocess → daemon → relay (APNs mock) → fake app over WSS; verifies allow/deny flowing back, first-wins on duplicate decisions, timeout producing no output (never times out into an approval) and the WAL drained.
+E2E coverage: a real `hook` subprocess → daemon (HTTP transport: batched `/v1/events` + long-poll `/v1/daemon/wait`) → relay (APNs mock) → fake app over WS; verifies allow/deny flowing back, first-wins on duplicate decisions, timeout producing no output (never times out into an approval) and the WAL drained.
 
 ## Release
 

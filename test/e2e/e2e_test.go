@@ -556,7 +556,9 @@ func (h *harness) queueDepth() (int, error) {
 	return int(st.QueueDepth), nil
 }
 
-// waitDaemonConnected 轮询 relay 指标，确保 WSS 上行已就绪。
+// waitDaemonConnected 轮询 relay 指标，确保 daemon 上行已就绪。
+// WSS 退役过渡期两种形态都认：WS 连接（devpilot_daemon_connections）
+// 或 HTTP 长轮询在场（devpilot_daemon_http_presence）——hook 2a 起走 HTTP。
 func (h *harness) waitDaemonConnected() {
 	h.t.Helper()
 	waitFor(h.t, 20*time.Second, "daemon 连接 relay", func() error {
@@ -569,7 +571,8 @@ func (h *harness) waitDaemonConnected() {
 		if err != nil {
 			return err
 		}
-		if strings.Contains(string(data), "devpilot_daemon_connections 1") {
+		if strings.Contains(string(data), "devpilot_daemon_connections 1") ||
+			strings.Contains(string(data), "devpilot_daemon_http_presence 1") {
 			return nil
 		}
 		return fmt.Errorf("指标中尚无在线 daemon")

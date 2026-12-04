@@ -3,12 +3,13 @@ go 1.26.0
 // 本地联调用的工作区示例。
 // 复制到本仓库根目录并改名为 go.work（已被 .gitignore 忽略）：
 //   cp go.work.example go.work
-// 这样 `use .` 指向本仓库，`../DevPilot-APNS` 指向同级仓库。
+// 这样 `use .` 指向本仓库，`../apns` 指向同级仓库（2026-11 迁移后本地
+// 目录名是 apns，非历史上的 DevPilot-APNS）。
 use (
 	.
-	../DevPilot-APNS
+	../apns
 )
 
 // 精确版本替换：Go 不允许对工作区模块使用「替换所有版本」。
-// 版本号需与 go.mod 中 require 的版本保持一致。
-replace github.com/devpilot-app/apns v0.5.0 => ../DevPilot-APNS
+// 版本号需与 go.mod 中 require 的版本保持一致（随 hook 的 apns 依赖升级）。
+replace github.com/devpilot-app/apns v0.7.0 => ../apns

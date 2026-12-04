@@ -213,18 +213,16 @@ func TestAuthAndOrigin(t *testing.T) {
 	}
 }
 
-func TestNonApprovalEventEnqueued(t *testing.T) {
+// 遥测三类停报(2026-12-04):tool_running 不入 WAL、不上行;本地应答链路
+// (204 给 agent)不受影响。
+func TestNonApprovalEventDropped(t *testing.T) {
 	e := newTestEnv(t, 2*time.Second, 0)
 	resp, body := e.do(t, reqOpts{agent: "claude", token: testToken, body: fixture(t, "pre_tool_use.json")})
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("期望 204，实际 %d %s", resp.StatusCode, body)
 	}
-	if e.wal.Len() != 1 || e.pub.count() != 1 {
-		t.Fatalf("事件应入队并上行: wal=%d pub=%d", e.wal.Len(), e.pub.count())
-	}
-	got := e.wal.Pending()[0]
-	if got.Type != wire.EventToolRunning || got.Payload.CommandSummary != "npm test" {
-		t.Fatalf("事件内容不符: %+v", got)
+	if e.wal.Len() != 0 || e.pub.count() != 0 {
+		t.Fatalf("遥测事件应被停报: wal=%d pub=%d", e.wal.Len(), e.pub.count())
 	}
 }
 
@@ -334,7 +332,9 @@ func TestApprovalTimeoutReturnsEmpty(t *testing.T) {
 	}
 }
 
-func TestToolEventsThrottled(t *testing.T) {
+// 遥测三类停报(2026-12-04)取代了原节流器:连续 tool 事件一律不进 WAL/
+// publisher,本地应答恒 204(agent 不受影响)。
+func TestToolEventsDropped(t *testing.T) {
 	e := newTestEnv(t, 2*time.Second, time.Hour)
 	body := fixture(t, "pre_tool_use.json")
 
@@ -344,8 +344,8 @@ func TestToolEventsThrottled(t *testing.T) {
 			t.Fatalf("期望 204，实际 %d", resp.StatusCode)
 		}
 	}
-	if e.pub.count() != 1 || e.wal.Len() != 1 {
-		t.Fatalf("窗口内应只发一条: pub=%d wal=%d", e.pub.count(), e.wal.Len())
+	if e.pub.count() != 0 || e.wal.Len() != 0 {
+		t.Fatalf("遥测事件应被停报: pub=%d wal=%d", e.pub.count(), e.wal.Len())
 	}
 }
 
@@ -447,25 +447,17 @@ func TestHostContextStamped(t *testing.T) {
 	}
 	<-done
 
-	// 工具事件:身份照盖,但 expires_at 与 tmux 不适用。
+	// 遥测三类停报(2026-12-04):tool 事件不再入 WAL/上行——身份盖章链路的
+	// 回归由上面的 approval_required 载体承担;这里只钉「tool 事件确实被
+	// 过滤,且本地应答仍是 204」。
 	resp, body := e.do(t, reqOpts{agent: "claude", token: testToken, body: fixture(t, "pre_tool_use.json")})
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("工具事件状态 = %d %s", resp.StatusCode, body)
 	}
-	tool := e.wal.Pending()[e.wal.Len()-1]
-	if tool.Type != wire.EventToolRunning {
-		t.Fatalf("工具事件类型 = %s", tool.Type)
-	}
-	if tool.Payload.Hostname != "eric-mbp.lan" || tool.Payload.Cwd == "" {
-		t.Fatalf("工具事件应带主机身份: %+v", tool.Payload)
-	}
-	if tool.ExpiresAt != 0 {
-		t.Fatalf("工具事件不应盖 expires_at: %+v", tool)
-	}
-	// tmux 坐标来自会话锚点缓存：本事件没带 header，沿用同会话上一次探到
-	// 的 main:2——探测偶发失败不再让后续事件丢坐标。
-	if tool.Payload.TmuxSession != "main" || tool.Payload.TmuxWindow != "2" {
-		t.Fatalf("工具事件应沿用会话锚点缓存的 tmux 坐标: %+v", tool.Payload)
+	for _, env := range e.wal.Pending() {
+		if env.Type == wire.EventToolRunning || env.Type == wire.EventToolFinished || env.Type == wire.EventSessionStarted {
+			t.Fatalf("遥测事件应被停报: %+v", env)
+		}
 	}
 }
 
@@ -480,10 +472,11 @@ func TestSessionAnchorCacheFallback(t *testing.T) {
 			`","tool_name":"Bash","cwd":"` + cwd + `"}`)
 	}
 
-	// 会话第一条事件：带项目根与 tmux 坐标（含窗格 id）。
+	// 会话第一条事件(载体 = Stop→task_complete:不阻塞、不受遥测停报影响):
+	// 带项目根与 tmux 坐标（含窗格 id）。
 	resp, respBody := e.do(t, reqOpts{agent: "claude", token: testToken,
 		tmux: "0", tmuxWin: "0", tmuxPane: "%0", projectDir: "/Users/eric/Desktop/DevPilot_App",
-		body: body("sess_anchor", "SessionStart", "/Users/eric/Desktop/DevPilot_App")})
+		body: body("sess_anchor", "Stop", "/Users/eric/Desktop/DevPilot_App")})
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("SessionStart 状态 = %d %s", resp.StatusCode, respBody)
 	}
@@ -497,7 +490,7 @@ func TestSessionAnchorCacheFallback(t *testing.T) {
 
 	// 同会话后续事件：探测落空（无 header）、cwd 已跟随 `cd` 漂到子目录。
 	resp, respBody = e.do(t, reqOpts{agent: "claude", token: testToken,
-		body: body("sess_anchor", "PreToolUse", "/Users/eric/Desktop/DevPilot_App/DevPilot-Hook")})
+		body: body("sess_anchor", "Stop", "/Users/eric/Desktop/DevPilot_App/DevPilot-Hook")})
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("后续事件状态 = %d %s", resp.StatusCode, respBody)
 	}
@@ -546,10 +539,11 @@ func TestProjectDirHeaderDrivesTitle(t *testing.T) {
 // 捡到本会话的坐标。
 func TestAnchorIsolationAcrossSessions(t *testing.T) {
 	e := newTestEnv(t, 2*time.Minute, 0)
-	body := []byte(`{"session_id":"sess_owner","hook_event_name":"SessionStart","cwd":"/tmp/p"}`)
+	// 载体 = Stop(task_complete,停报豁免;SessionStart 遥测已停)。
+	body := []byte(`{"session_id":"sess_owner","hook_event_name":"Stop","cwd":"/tmp/p"}`)
 	e.do(t, reqOpts{agent: "claude", token: testToken, tmux: "0", tmuxWin: "3", body: body})
 	resp, respBody := e.do(t, reqOpts{agent: "claude", token: testToken,
-		body: []byte(`{"session_id":"sess_other","hook_event_name":"SessionStart","cwd":"/tmp/q"}`)})
+		body: []byte(`{"session_id":"sess_other","hook_event_name":"Stop","cwd":"/tmp/q"}`)})
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("状态 = %d %s", resp.StatusCode, respBody)
 	}
@@ -563,7 +557,7 @@ func TestAnchorIsolationAcrossSessions(t *testing.T) {
 // 若被复用，不得捡到旧坐标。
 func TestSessionEndForgetsAnchor(t *testing.T) {
 	e := newTestEnv(t, 2*time.Minute, 0)
-	body := []byte(`{"session_id":"sess_end","hook_event_name":"SessionStart","cwd":"/tmp/p"}`)
+	body := []byte(`{"session_id":"sess_end","hook_event_name":"Stop","cwd":"/tmp/p"}`)
 	e.do(t, reqOpts{agent: "claude", token: testToken, tmux: "0", tmuxWin: "1", body: body})
 	e.do(t, reqOpts{agent: "claude", token: testToken,
 		body: []byte(`{"session_id":"sess_end","hook_event_name":"SessionEnd","cwd":"/tmp/p"}`)})

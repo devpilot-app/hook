@@ -152,6 +152,8 @@ func checkGateway(cfg *config.Config, paths config.Paths) checkResult {
 }
 
 // checkRelayHealth 顺带用 HTTP Date 估算时钟偏差（JWT iat 对时钟敏感）。
+// 再探一次 HTTP 传输能力（/v1/daemon/wait）：旧 relay（< v0.9）404，
+// hook 的 WAL 会只进不出——doctor 必须把这句话说在前面。
 func checkRelayHealth(cfg *config.Config) checkResult {
 	if cfg.RelayURL == "" {
 		return checkResult{"relay", "warn", "relay not configured (written after pair, default " + config.DefaultRelayURL + ")"}
@@ -164,6 +166,22 @@ func checkRelayHealth(cfg *config.Config) checkResult {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return checkResult{"relay", "fail", fmt.Sprintf("/healthz HTTP %d", resp.StatusCode)}
+	}
+	// 能力探针:timeout=1 的 wait 在健康 relay 上挂起 1s 后 204。
+	probe, err := http.NewRequest(http.MethodGet,
+		strings.TrimRight(cfg.RelayURL, "/")+"/v1/daemon/wait?timeout=1", nil)
+	if err == nil {
+		probe.Header.Set("Authorization", "Bearer "+cfg.DaemonCredential)
+		probeResp, perr := client.Do(probe)
+		if perr == nil {
+			probeResp.Body.Close()
+			switch {
+			case probeResp.StatusCode == http.StatusNotFound || probeResp.StatusCode == http.StatusMethodNotAllowed:
+				return checkResult{"relay", "fail", "relay too old for this hook version (needs relay >= v0.9)"}
+			case probeResp.StatusCode == http.StatusUnauthorized:
+				return checkResult{"relay", "warn", "HTTP transport probe unauthorized (credential stale?)"}
+			}
+		}
 	}
 	return checkResult{"relay", "ok", cfg.RelayURL}
 }

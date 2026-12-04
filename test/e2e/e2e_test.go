@@ -11,7 +11,6 @@ package e2e
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,8 +24,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/coder/websocket"
 
 	"github.com/devpilot-app/apns/pkg/wire"
 	"github.com/devpilot-app/hook/internal/config"
@@ -44,37 +41,47 @@ type harness struct {
 	gatewayURL    string
 	appCredential string
 	token         string
-	app           *websocket.Conn
 	deviceID      string
 
 	relayLog *lockedBuffer
 	serveLog *lockedBuffer
-
-	// buffered 暂存「本轮等待目标之外」的 WSS 消息:决策 ack 与 close 广播
-	// 存在竞态,固定顺序逐条读会消费掉别人的消息。各等待器先扫缓冲再读连接。
-	buffered []any
 }
 
-// readMatching 带过滤的消息读取:先扫缓冲,再从连接读;不匹配的入缓冲供
-// 后续等待者消费(子测试串行跑,无并发,不需要锁)。
-func (h *harness) readMatching(t *testing.T, timeout time.Duration, what string, match func(any) bool) any {
+// pollEvents 轮询 GET /v1/pending（对账口，WS resync 的等价物）直到匹配
+// 事件出现。2b：假 App 不再连 WSS——App 的事件面 = APNs + 对账拉取。
+func (h *harness) pollEvents(t *testing.T, timeout time.Duration, what string, match func(wire.Envelope) bool) wire.Envelope {
 	t.Helper()
-	for i, msg := range h.buffered {
-		if match(msg) {
-			h.buffered = append(h.buffered[:i], h.buffered[i+1:]...)
-			return msg
-		}
-	}
 	deadline := time.Now().Add(timeout)
+	client := &http.Client{Timeout: 5 * time.Second}
+	var count int
 	for time.Now().Before(deadline) {
-		msg := readMsg(t, h.app, time.Until(deadline))
-		if match(msg) {
-			return msg
+		req, err := http.NewRequest(http.MethodGet, h.relayURL+"/v1/pending", nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		h.buffered = append(h.buffered, msg)
+		req.Header.Set("Authorization", "Bearer "+h.appCredential)
+		resp, err := client.Do(req)
+		if err == nil {
+			data, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var rs wire.ResyncResult
+				if err := json.Unmarshal(data, &rs); err == nil {
+					all := append(append([]wire.Envelope{}, rs.Pending...), rs.Events...)
+					count = len(all)
+					for _, env := range all {
+						if match(env) {
+							return env
+						}
+					}
+				}
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
 	}
-	t.Fatalf("未等到 %s\nrelay 日志:\n%s\ndaemon 日志:\n%s", what, h.relayLog.String(), h.serveLog.String())
-	return nil
+		t.Fatalf("未等到 %s（窗口内 %d 条事件）\nrelay 日志:\n%s\ndaemon 日志:\n%s",
+			what, count, h.relayLog.String(), h.serveLog.String())
+	return wire.Envelope{}
 }
 
 // lockedBuffer 让命令输出可以被测试与 exec goroutine 安全并发访问。
@@ -186,16 +193,10 @@ func newHarness(t *testing.T) *harness {
 	waitHTTP(t, h.gatewayURL+"/healthz", 20*time.Second, h.serveLog)
 	h.token = readToken(t, h.hookDir)
 	h.waitDaemonConnected()
-
-	// 假 App 连上 relay，后续所有决策都从这条连接下发。
-	h.app = h.dialApp()
 	return h
 }
 
 func (h *harness) close() {
-	if h.app != nil {
-		_ = h.app.Close(websocket.StatusNormalClosure, "")
-	}
 }
 
 // pair 运行真实 pair 命令并提取配对码。
@@ -258,37 +259,15 @@ func (h *harness) configure(hookDir string) {
 	}
 }
 
-func (h *harness) dialApp() *websocket.Conn {
-	h.t.Helper()
-	wsURL := strings.Replace(h.relayURL, "http://", "ws://", 1) + "/ws/app"
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + h.appCredential}},
-	})
-	if err != nil {
-		h.t.Fatalf("App WSS 连接失败: %v", err)
-	}
-	if err := writeJSON(ctx, conn, wire.Hello{
-		V: wire.Version, Kind: wire.KindHello, MsgID: "m_e2e_app",
-		Role: wire.RoleApp, DeviceID: h.deviceID, TS: time.Now().Unix(),
-	}); err != nil {
-		h.t.Fatalf("发送 App hello 失败: %v", err)
-	}
-	msg := readMsg(h.t, conn, 10*time.Second)
-	if _, ok := msg.(*wire.HelloAck); !ok {
-		h.t.Fatalf("期望 hello_ack，收到 %T", msg)
-	}
-	return conn
-}
-
 // runApproval 跑一次 hook 子进程，并在假 App 侧下发指定决策。
 func (h *harness) runApproval(t *testing.T, toolUseID string, decision wire.DecisionKind, wantOut string) {
 	t.Helper()
 	cmd, stdout, stderr := h.startHook(t, toolUseID)
 	env := h.waitApproval(t, toolUseID)
 	h.assertEnriched(t, env)
-	h.sendDecision(t, env.ApprovalID, decision)
+	if status := h.restDecision(t, env.ApprovalID, decision, h.appCredential); status != string(wire.AckAccepted) {
+		t.Fatalf("决策状态 = %s，期望 accepted", status)
+	}
 	h.waitHookExit(t, cmd, 20*time.Second)
 
 	// 重复决策必须 first-wins：第二次只返回 already_decided，不改变结果。
@@ -389,11 +368,9 @@ func (h *harness) assertEnriched(t *testing.T, env *wire.Envelope) {
 func (h *harness) waitClose(t *testing.T, approvalID, wantReason string) {
 	t.Helper()
 	wantEventID := "close-" + approvalID
-	msg := h.readMatching(t, 10*time.Second, "approval_closed "+approvalID, func(m any) bool {
-		env, ok := m.(*wire.Envelope)
-		return ok && env.Type == wire.EventApprovalClosed && env.EventID == wantEventID
+	env := h.pollEvents(t, 10*time.Second, "approval_closed "+approvalID, func(env wire.Envelope) bool {
+		return env.Type == wire.EventApprovalClosed && env.EventID == wantEventID
 	})
-	env := msg.(*wire.Envelope)
 	if env.Payload.StatusText != wantReason {
 		t.Fatalf("close 原因 = %q，期望 %q", env.Payload.StatusText, wantReason)
 	}
@@ -467,37 +444,19 @@ func (h *harness) startHook(t *testing.T, toolUseID string) (*exec.Cmd, *lockedB
 func (h *harness) waitApproval(t *testing.T, toolUseID string) *wire.Envelope {
 	t.Helper()
 	wantSession := "sess_e2e_" + toolUseID
-	msg := h.readMatching(t, 20*time.Second, "审批事件 "+toolUseID, func(m any) bool {
-		env, ok := m.(*wire.Envelope)
-		return ok && env.Type == wire.EventApprovalRequired &&
+	env := h.pollEvents(t, 20*time.Second, "审批事件 "+toolUseID, func(env wire.Envelope) bool {
+		return env.Type == wire.EventApprovalRequired &&
 			env.ApprovalID != "" && env.SessionID == wantSession
 	})
-	return msg.(*wire.Envelope)
+	return &env
 }
 
-func (h *harness) sendDecision(t *testing.T, approvalID string, decision wire.DecisionKind) {
-	t.Helper()
-	h.sendDecisionExpect(t, approvalID, decision, wire.AckAccepted)
-}
-
-// sendDecisionExpect 下发决策并校验 relay 返回的状态。
+// sendDecisionExpect 走 POST /v1/decisions（与 WSS 决策在 relay 共路
+// first-wins）并校验返回状态——REST 响应内联 status，无 ack 帧。
 func (h *harness) sendDecisionExpect(t *testing.T, approvalID string, decision wire.DecisionKind, want wire.AckStatus) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	msgID := fmt.Sprintf("m_e2e_%s_%d", approvalID, time.Now().UnixNano())
-	if err := writeJSON(ctx, h.app, wire.Decision{
-		V: wire.Version, Kind: wire.KindDecision, MsgID: msgID,
-		ApprovalID: approvalID, Decision: decision, TS: time.Now().Unix(),
-	}); err != nil {
-		t.Fatalf("发送决策失败: %v", err)
-	}
-	msg := h.readMatching(t, 10*time.Second, "决策 ack "+approvalID, func(m any) bool {
-		ack, ok := m.(*wire.Ack)
-		return ok && ack.ApprovalID == approvalID && ack.RefMsgID == msgID
-	})
-	if ack := msg.(*wire.Ack); ack.Status != want {
-		t.Fatalf("决策 ack 状态 = %s，期望 %s", ack.Status, want)
+	if status := h.restDecision(t, approvalID, decision, h.appCredential); status != string(want) {
+		t.Fatalf("决策状态 = %s，期望 %s", status, want)
 	}
 }
 
@@ -667,27 +626,4 @@ func readToken(t *testing.T, hookDir string) string {
 		t.Fatalf("读取网关 token 失败: %v", err)
 	}
 	return strings.TrimSpace(string(data))
-}
-
-func readMsg(t *testing.T, conn *websocket.Conn, timeout time.Duration) any {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	_, data, err := conn.Read(ctx)
-	if err != nil {
-		t.Fatalf("读取 WSS 消息失败: %v", err)
-	}
-	msg, err := wire.Decode(data)
-	if err != nil {
-		t.Fatalf("解析 WSS 消息失败: %v\n%s", err, data)
-	}
-	return msg
-}
-
-func writeJSON(ctx context.Context, conn *websocket.Conn, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return conn.Write(ctx, websocket.MessageText, data)
 }

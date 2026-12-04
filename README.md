@@ -130,7 +130,7 @@ go test -race -tags=e2e ./test/e2e -v   # needs the sibling apns checkout (DEVPI
 make build                    # ./bin/devpilot-hook
 ```
 
-E2E coverage: a real `hook` subprocess → daemon (HTTP transport: batched `/v1/events` + long-poll `/v1/daemon/wait`) → relay (APNs mock) → fake app over WS; verifies allow/deny flowing back, first-wins on duplicate decisions, timeout producing no output (never times out into an approval) and the WAL drained.
+E2E coverage: a real `hook` subprocess → daemon (HTTP transport: batched `/v1/events` + long-poll `/v1/daemon/wait`) → relay (APNs mock) → fake app over HTTP (reconciliation polling); verifies allow/deny flowing back, first-wins on duplicate decisions, timeout producing no output (never times out into an approval) and the WAL drained.
 
 ## Release
 

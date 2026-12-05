@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -200,4 +201,49 @@ func TestRefreshPublicIP(t *testing.T) {
 // discardLogger 静音 slog(测试不刷 stderr)。
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// TestProbeCloudPublicIPExported 导出封装(一次性进程用):闸开时现探一次并
+// 受 ctx 预算约束;平台闸关死(darwin)直接返回空、不发任何请求。
+func TestProbeCloudPublicIPExported(t *testing.T) {
+	origProbe := publicProbeEnabled
+	defer func() { publicProbeEnabled = origProbe }()
+
+	t.Run("平台闸关死不发请求", func(t *testing.T) {
+		var hits int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			atomic.AddInt32(&hits, 1)
+			_, _ = w.Write([]byte("52.95.10.7"))
+		}))
+		defer srv.Close()
+		withIMDS(t, srv.URL, "10.10.0.5")
+		publicProbeEnabled = func() bool { return false }
+
+		if got := ProbeCloudPublicIP(context.Background(), time.Second); got != "" {
+			t.Fatalf("平台闸关死必须恒空,得到 %q", got)
+		}
+		if atomic.LoadInt32(&hits) != 0 {
+			t.Fatalf("平台闸关死不得发请求,实际 %d 次", hits)
+		}
+	})
+
+	t.Run("闸开时现探一次", func(t *testing.T) {
+		srv, _ := imdsFixture(t, true, http.StatusOK, "52.95.10.7", "10.10.0.5")
+		withIMDS(t, srv.URL, "10.10.0.5")
+		publicProbeEnabled = func() bool { return true }
+
+		if got := ProbeCloudPublicIP(context.Background(), time.Second); got != "52.95.10.7" {
+			t.Fatalf("应探到公网 IP,得到 %q", got)
+		}
+	})
+
+	t.Run("探不到一律空串", func(t *testing.T) {
+		srv, _ := imdsFixture(t, true, http.StatusNotFound, "", "10.10.0.5")
+		withIMDS(t, srv.URL, "10.10.0.5")
+		publicProbeEnabled = func() bool { return true }
+
+		if got := ProbeCloudPublicIP(context.Background(), time.Second); got != "" {
+			t.Fatalf("无元数据应返回空串,得到 %q", got)
+		}
+	})
 }

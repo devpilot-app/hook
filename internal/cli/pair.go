@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
@@ -28,7 +29,26 @@ type pairSessionRequest struct {
 	DaemonCredHash string `json:"daemon_cred_hash"`
 	DaemonName     string `json:"daemon_name"`
 	ExpiresAt      int64  `json:"expires_at"`
+	// 主机线索(v0.13 加性字段;relay 只验形状,App 兑换后据此判断「这台主机
+	// 是否已建过」并预填新建主机表单)。此前握手里只有一个展示名,App 只能
+	// 把它当地址填——云服务器上是不可路由的内部主机名。
+	HostIP   string `json:"host_ip,omitempty"`
+	PublicIP string `json:"public_ip,omitempty"`
+	Hostname string `json:"hostname,omitempty"`
+	User     string `json:"user,omitempty"`
 }
+
+// pairPublicIPBudget 是 pair 进程内一次性云元数据探测的预算。pair 是交互式
+// 命令,用户正盯着终端等二维码——预算盖住 IMDS 两三跳(实例内 <10ms)再加
+// 余量,探不到就留空,绝不让人等。
+const pairPublicIPBudget = 1500 * time.Millisecond
+
+// 测试缝(同 agent 包的 privateIPv4Nets / kernelHostname 惯例):单测注入固定
+// 快照与探测结果,不碰真实网卡、不发网络请求。
+var (
+	snapshotHostInfo   = agent.SnapshotHostInfo
+	probeCloudPublicIP = agent.ProbeCloudPublicIP
+)
 
 func runPair(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
@@ -61,12 +81,25 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	expires := time.Now().Add(15 * time.Minute).Unix()
+	// 主机线索:内网 IP / 主机名 / 用户名是纯系统调用,随取随得;公网 IP 在
+	// 本进程内现探一次云元数据(不依赖常驻 daemon 在跑——pair 可以先于
+	// install 执行,容器里服务注册也可能失败)。探测失败/超时一律留空,
+	// 不影响配对。网卡直绑公网(VPS 形态)由快照直接给出,元数据补不上时用它。
+	info := snapshotHostInfo()
+	publicIP := probeCloudPublicIP(context.Background(), pairPublicIPBudget)
+	if publicIP == "" {
+		publicIP = info.PublicIP
+	}
 	reqBody := pairSessionRequest{
 		Code:           code,
 		DaemonID:       cfg.DaemonID,
 		DaemonCredHash: hashSecret(secret),
 		DaemonName:     agent.DisplayName(),
 		ExpiresAt:      expires,
+		HostIP:         info.PrimaryIP,
+		PublicIP:       publicIP,
+		Hostname:       info.Hostname,
+		User:           info.User,
 	}
 	payload, _ := json.Marshal(reqBody)
 

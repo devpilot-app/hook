@@ -22,6 +22,8 @@ github.com/devpilot-app/apns v0.9.0 h1:brlU4UViJ4HPZZ8j+KJgn1QUcuMzC6rWvGTJLTxaK
 github.com/devpilot-app/apns v0.9.0/go.mod h1:W9v+btQM7vQZatI6KxSUWyoSd9SmZqqo9ZCm+CUVJ8w=
 github.com/devpilot-app/apns v0.12.0 h1:jRR0spz/wvnv81dwxeZz27QoaIaP5rrJX99tE2ziEBQ=
 github.com/devpilot-app/apns v0.12.0/go.mod h1:r2lZW0W7aih1tbJ5ZQIGchhi8GkA1B4paIBAl7x2Q7A=
+github.com/devpilot-app/apns v0.13.0 h1:CkOTUZUuu8/SvCpePEvfyi0aIye5ypHsB31CH21c3w0=
+github.com/devpilot-app/apns v0.13.0/go.mod h1:r2lZW0W7aih1tbJ5ZQIGchhi8GkA1B4paIBAl7x2Q7A=
 github.com/dunglas/httpsfv v1.1.2 h1:432E+FKy2DLMbVcZeAnOuM7nhyJ4vTiH7b9iXJ/Dkmc=
 github.com/dunglas/httpsfv v1.1.2/go.mod h1:zID2mqw9mFsnt7YC3vYQ9/cjq30q41W+1AnDwH8TiMg=
 github.com/filecoin-project/go-clock v0.1.0 h1:SFbYIM75M8NnFm1yMHhN9Ahy3W5bEZV9gd6MPfXbKVU=

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -9,7 +10,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/devpilot-app/hook/internal/agent"
 	"github.com/devpilot-app/hook/internal/config"
 )
 
@@ -21,7 +24,18 @@ type pairRequestCapture struct {
 	body   pairSessionRequest
 }
 
+// stubHostHints 把 pair 的两个测试缝换成固定实现:主机快照与云元数据探测都
+// 不碰真实网卡、不发网络请求(Linux CI runner 跑在 Azure 虚机上,
+// 169.254.169.254 真的有应答方)。返回还原函数。
+func stubHostHints(info agent.HostInfo, publicIP string) func() {
+	origSnap, origProbe := snapshotHostInfo, probeCloudPublicIP
+	snapshotHostInfo = func() agent.HostInfo { return info }
+	probeCloudPublicIP = func(context.Context, time.Duration) string { return publicIP }
+	return func() { snapshotHostInfo, probeCloudPublicIP = origSnap, origProbe }
+}
+
 func TestPairSendsDaemonIDAndCredential(t *testing.T) {
+	t.Cleanup(stubHostHints(agent.HostInfo{}, ""))
 	secret := strings.Repeat("s", 32)
 	cred := "dpd_dd_test_" + secret
 	var (
@@ -98,6 +112,79 @@ func TestPairSendsDaemonIDAndCredential(t *testing.T) {
 	if !strings.Contains(stderr.String(), "401") {
 		t.Fatalf("stderr = %s", stderr.String())
 	}
+}
+
+// runPairAgainst 跑一次 pair 并返回 relay 收到的请求体。hostHints 决定测试缝
+// 的固定实现(快照 / 元数据探测结果)。
+func runPairAgainst(t *testing.T, info agent.HostInfo, metaPublicIP string) pairSessionRequest {
+	t.Helper()
+	t.Cleanup(stubHostHints(info, metaPublicIP))
+	var captured pairSessionRequest
+	raw := make(chan []byte, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		raw <- body
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"daemon_id":"dd_test"}`)
+	}))
+	defer ts.Close()
+
+	paths := config.NewPaths(t.TempDir())
+	cfg := config.Default()
+	cfg.DaemonID = "dd_test"
+	cfg.DaemonCredential = "dpd_dd_test_" + strings.Repeat("s", 32)
+	if err := cfg.Save(paths); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runPair([]string{"--dir", paths.Dir, "--relay", ts.URL, "--no-qr"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	select {
+	case body := <-raw:
+		if err := json.Unmarshal(body, &captured); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("relay 未收到配对会话请求")
+	}
+	return captured
+}
+
+// TestPairCarriesHostHints 配对握手带上主机线索(v0.13)——App 兑换后据此判断
+// 「这台主机是否已建过」并预填表单。此前只有一个展示名,云服务器上被当成
+// 地址填进去的是不可路由的内部主机名。
+func TestPairCarriesHostHints(t *testing.T) {
+	t.Run("云主机:公网 IP 来自云元数据", func(t *testing.T) {
+		got := runPairAgainst(t, agent.HostInfo{
+			Hostname: "ip-172-31-42-119", PrimaryIP: "172.31.42.119", User: "ubuntu",
+		}, "52.95.10.7")
+		if got.HostIP != "172.31.42.119" || got.PublicIP != "52.95.10.7" ||
+			got.Hostname != "ip-172-31-42-119" || got.User != "ubuntu" {
+			t.Fatalf("主机线索不符: %+v", got)
+		}
+	})
+
+	t.Run("VPS:元数据探不到时回落网卡直绑公网", func(t *testing.T) {
+		got := runPairAgainst(t, agent.HostInfo{
+			Hostname: "vps-1", PrimaryIP: "10.0.0.5", PublicIP: "93.184.216.34", User: "root",
+		}, "")
+		if got.PublicIP != "93.184.216.34" {
+			t.Fatalf("应回落网卡直绑公网,得到 %q", got.PublicIP)
+		}
+	})
+
+	t.Run("Mac/非云:公网恒空,键不发", func(t *testing.T) {
+		got := runPairAgainst(t, agent.HostInfo{
+			Hostname: "Erics-MacBook-Pro.local", PrimaryIP: "192.168.1.20", User: "eric",
+		}, "")
+		if got.PublicIP != "" {
+			t.Fatalf("非云机器不应上报公网 IP,得到 %q", got.PublicIP)
+		}
+		if got.HostIP != "192.168.1.20" || got.Hostname != "Erics-MacBook-Pro.local" {
+			t.Fatalf("内网线索应照常上报: %+v", got)
+		}
+	})
 }
 
 func TestUnpairClearsIdentity(t *testing.T) {

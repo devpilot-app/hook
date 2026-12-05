@@ -166,3 +166,36 @@ func imdsGet(ctx context.Context, client *http.Client, token, path string) (stri
 	}
 	return strings.TrimSpace(string(data)), nil
 }
+
+// SnapshotHostInfo 是一次性进程(pair / doctor)取主机身份快照的导出入口:
+// 纯系统调用,不做网络 I/O,随取随得。常驻 daemon 走带 TTL 的
+// HostInfoProvider;这里每次都现探——pair 一辈子只跑一次,没有缓存的价值。
+func SnapshotHostInfo() HostInfo {
+	return collectHostInfo()
+}
+
+// ProbeCloudPublicIP 是一次性进程探测云元数据公网 IP 的导出入口(pair 用):
+// 现探一次,预算 timeout,失败/超时/非云机器一律空串,绝不阻塞调用方。
+//
+// 受 publicProbeEnabled 平台闸约束(darwin 直接返回空):Mac 一律不探测,
+// 与常驻 daemon 的 RefreshPublicIP 同一条口径。pair 不能依赖常驻 daemon 的
+// 缓存——pair 可以在 install 之前执行,容器里服务注册也可能失败。
+func ProbeCloudPublicIP(ctx context.Context, timeout time.Duration) string {
+	if !publicProbeEnabled() {
+		return ""
+	}
+	if timeout <= 0 {
+		timeout = imdsTimeout
+	}
+	// 独立 client:pair 的预算比常驻 daemon 的单次探测可能更短,不能共用 Timeout。
+	client := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+		},
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return probePublicIP(ctx, client)
+}

@@ -410,7 +410,8 @@ func TestHostContextStamped(t *testing.T) {
 	e := newTestEnvOpts(t, 2*time.Minute, 0, func(p *Params) {
 		p.Now = func() time.Time { return fixed }
 		p.HostInfo = func() agent.HostInfo {
-			return agent.HostInfo{Hostname: "eric-mbp.lan", PrimaryIP: "192.168.1.23", User: "eric"}
+			return agent.HostInfo{Hostname: "eric-mbp.lan", PrimaryIP: "192.168.1.23",
+				PublicIP: "52.95.10.7", User: "eric"}
 		}
 	})
 
@@ -430,7 +431,8 @@ func TestHostContextStamped(t *testing.T) {
 	if env.Type != wire.EventApprovalRequired {
 		t.Fatalf("事件类型 = %s", env.Type)
 	}
-	if env.Payload.Hostname != "eric-mbp.lan" || env.Payload.HostIP != "192.168.1.23" || env.Payload.User != "eric" {
+	if env.Payload.Hostname != "eric-mbp.lan" || env.Payload.HostIP != "192.168.1.23" ||
+		env.Payload.PublicIP != "52.95.10.7" || env.Payload.User != "eric" {
 		t.Fatalf("主机身份缺失: %+v", env.Payload)
 	}
 	if env.Payload.Cwd != "/Users/eric/Dev/demo-app" {

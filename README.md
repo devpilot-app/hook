@@ -120,6 +120,29 @@ token never requires reinstalling it. Upgrading OpenCode across a major version
 is self-healed by `serve`; `doctor` warns when the plugin generation does not
 match the installed CLI.
 
+### Cloud servers report a public IP (`payload.public_ip`)
+
+Approval events carry `host_ip` — the daemon's LAN address — which is useless
+on a cloud VM (EC2 reports `172.31.x.x`; the public IP is a 1:1 NAT at the
+Internet Gateway and never appears on the NIC). For that case the daemon also
+reports `public_ip`, the inbound-routable public IPv4, so the app can match,
+prefill, and dial the right address. Only cloud servers report it:
+
+- **macOS never probes** (2026-12-05 product decision): your Mac reports its
+  LAN address only — remote access to it goes through Direct Link hole
+  punching, so it does not need a public IP.
+- On Linux the daemon uses two authoritative sources: an IP bound directly on
+  a NIC (GCP / DigitalOcean / Hetzner style), or the cloud instance metadata
+  service (AWS IMDS v2 with a `local-ipv4` self-check against the NIC set).
+  Observed/egress addresses (relay-side source IP, STUN mappings) are
+  deliberately **not** used — a NAT gateway EIP, a home router's WAN address,
+  or a proxy exit is not this machine.
+- Probing runs in the background; approval delivery never waits on it. If the
+  metadata service is absent, the daemon gives up after a ~15 min startup
+  window (non-cloud machines) and reports no `public_ip`.
+- Verify without triggering an approval: `devpilot-hook doctor` shows
+  `public_ip=…` on the gateway line (`-` when absent).
+
 ## Development & testing
 
 ```bash

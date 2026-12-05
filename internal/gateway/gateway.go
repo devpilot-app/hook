@@ -257,6 +257,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"pending_approvals": s.p.Registry.Len(),
 		"queue_depth":       s.p.WAL.Len(),
 	}
+	// 主机身份块(含 public_ip)放在 gateway 自身而不是 serve 的 ExtraStatus:
+	// 端口冲突退化路径(serveOnRandomPort)不传 ExtraStatus,doctor 仍要能在
+	// EC2 上直接核对云元数据探测结果。
+	if s.p.HostInfo != nil {
+		h := s.p.HostInfo()
+		resp["host"] = map[string]string{
+			"hostname":  h.Hostname,
+			"ip":        h.PrimaryIP,
+			"public_ip": h.PublicIP,
+		}
+	}
 	if s.p.ExtraStatus != nil {
 		maps.Copy(resp, s.p.ExtraStatus())
 	}
@@ -456,6 +467,7 @@ func (s *Server) stampHostContext(env *wire.Envelope, in agent.Input, anchor ses
 		h := s.p.HostInfo()
 		env.Payload.Hostname = h.Hostname
 		env.Payload.HostIP = h.PrimaryIP
+		env.Payload.PublicIP = h.PublicIP
 		env.Payload.User = h.User
 	}
 	env.Payload.Cwd = in.Cwd

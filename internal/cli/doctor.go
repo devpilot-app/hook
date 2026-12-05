@@ -157,8 +157,18 @@ func checkGateway(cfg *config.Config, paths config.Paths) checkResult {
 	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
 		return checkResult{"gateway", "warn", "could not parse status response"}
 	}
-	return checkResult{"gateway", "ok", fmt.Sprintf("queue_depth=%v pending=%v",
-		status["queue_depth"], status["pending_approvals"])}
+	// public_ip 来自云元数据探测(仅云服务器;Mac 恒 "-"):EC2 上不触发
+	// 审批也能核对探测结果,与 IMDS 手查对得上才算通。
+	detail := fmt.Sprintf("queue_depth=%v pending=%v",
+		status["queue_depth"], status["pending_approvals"])
+	if host, ok := status["host"].(map[string]any); ok {
+		pip, _ := host["public_ip"].(string)
+		if pip == "" {
+			pip = "-"
+		}
+		detail += " public_ip=" + pip
+	}
+	return checkResult{"gateway", "ok", detail}
 }
 
 // checkRelayHealth 顺带用 HTTP Date 估算时钟偏差（JWT iat 对时钟敏感）。

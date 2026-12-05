@@ -153,6 +153,10 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 
 	go janitor(ctx, reg, gw, callsTTL)
 
+	// 云元数据公网 IP 探测(仅云服务器;darwin 平台闸直接返回)。后台跑:
+	// 审批路径的 HostInfo.Get 只读缓存,永不等待网络。
+	go hostInfo.RefreshPublicIP(ctx, logger)
+
 	if engine != nil {
 		if err := engine.Start(ctx); err != nil {
 			fmt.Fprintf(stderr, "warning: direct engine failed to start: %v\n", err)

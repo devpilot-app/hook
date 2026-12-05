@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/coder/websocket v1.8.13
-	github.com/devpilot-app/apns v0.9.0
+	github.com/devpilot-app/apns v0.12.0
 )
 
 require (

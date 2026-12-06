@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -20,19 +21,32 @@ var (
 // autoRegisterService 尽力注册开机自启（launchd agent / systemd user
 // unit）。App 配对卡片只教用户跑三条命令，`service install` 单独一步
 // 会被漏掉（EC2 实锤），所以收编进 install：
-//   - 成功：打一行确认；
-//   - 失败（容器 / CI 等无 systemd user 会话环境）：不算失败，只提示
-//     手动命令——`service install` 仍是逃生通道。
-func autoRegisterService(exe, dir string, stdout io.Writer) {
-	if err := installService(exe, dir); err != nil {
-		fmt.Fprintf(stdout,
-			"note: auto-start service not registered (%v) — run `devpilot-hook service install` later\n", err)
-		return
+//   - 成功：打一行确认，返回 nil；
+//   - 失败且注册前有在跑的守护进程被打断未恢复
+//     （RegisterError.WasLoaded=true）：向 stderr 显著报错并给出恢复
+//     命令，返回非 nil 让 install 以非零退出——守护进程死了绝不能
+//     装作无事发生继续打印「next: pair」；
+//   - 其余失败（容器 / CI 等无服务管理器环境）：不算失败，只把提示
+//     打到 stderr，返回 nil——`service install` 仍是逃生通道。
+func autoRegisterService(exe, dir string, stdout, stderr io.Writer) error {
+	err := installService(exe, dir)
+	if err == nil {
+		fmt.Fprintf(stdout, "registered auto-start service: %s\n", service.Path())
+		if hint := lingerHint(); hint != "" {
+			fmt.Fprintf(stdout, "note: %s\n", hint)
+		}
+		return nil
 	}
-	fmt.Fprintf(stdout, "registered auto-start service: %s\n", service.Path())
-	if hint := lingerHint(); hint != "" {
-		fmt.Fprintf(stdout, "note: %s\n", hint)
+	var regErr *service.RegisterError
+	if errors.As(err, &regErr) && regErr.WasLoaded {
+		fmt.Fprintf(stderr,
+			"error: auto-start service registration failed (%v) — the daemon that was running before install is not restored; recover with `devpilot-hook service install`\n",
+			regErr.Err)
+		return err
 	}
+	fmt.Fprintf(stderr,
+		"note: auto-start service not registered (%v) — run `devpilot-hook service install` later\n", err)
+	return nil
 }
 
 func runInstall(args []string, stdout, stderr io.Writer) int {
@@ -125,7 +139,12 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	autoRegisterService(exe, dir, stdout)
+	if err := autoRegisterService(exe, dir, stdout, stderr); err != nil {
+		// 打断了在跑的守护进程且未恢复:上面已打印 error 与恢复命令,
+		// 这里以非零退出,并跳过「state directory / next: pair」这类
+		// 一切正常的收尾行。
+		return 1
+	}
 	fmt.Fprintf(stdout, "state directory: %s\n", paths.Dir)
 	fmt.Fprintln(stdout, "next: devpilot-hook pair --relay https://<your relay host>")
 	return 0

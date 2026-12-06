@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/devpilot-app/hook/internal/config"
+	"github.com/devpilot-app/hook/internal/service"
 )
 
 // stubService 把 service 注册与 linger 提示换成桩，返回恢复函数。
@@ -43,7 +44,8 @@ func TestInstallAutoRegistersService(t *testing.T) {
 }
 
 // TestInstallServiceRegistrationNonFatal 注册失败（容器 / CI 没有
-// systemd user 会话）不算失败：提示手动命令，退出码仍 0。
+// systemd user 会话）不算失败：note 提示挪到 stderr（不与正常输出
+// 混在一起被埋掉），退出码仍 0，stdout 不出现该提示。
 func TestInstallServiceRegistrationNonFatal(t *testing.T) {
 	inHome(t)
 	stubService(t, fmt.Errorf("systemctl enable failed: fork/exec: no such file or directory"), "")
@@ -52,12 +54,58 @@ func TestInstallServiceRegistrationNonFatal(t *testing.T) {
 	if code := runInstall([]string{}, &stdout, &stderr); code != 0 {
 		t.Fatalf("注册失败不应影响退出码，exit = %d, stderr: %s", code, stderr.String())
 	}
-	out := stdout.String()
-	if !strings.Contains(out, "note: auto-start service not registered") {
-		t.Fatalf("缺少失败提示:\n%s", out)
+	if out := stdout.String(); strings.Contains(out, "note: auto-start service not registered") {
+		t.Fatalf("note 不应再走 stdout:\n%s", out)
 	}
-	if !strings.Contains(out, "devpilot-hook service install") {
-		t.Fatalf("失败提示应带手动命令:\n%s", out)
+	errOut := stderr.String()
+	if !strings.Contains(errOut, "note: auto-start service not registered") {
+		t.Fatalf("缺少失败提示:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "devpilot-hook service install") {
+		t.Fatalf("失败提示应带手动命令:\n%s", errOut)
+	}
+}
+
+// TestInstallRegistersServiceKilledDaemon 注册前服务在跑、被 install
+// 打断且未恢复（RegisterError.WasLoaded=true）:必须显著报错并以
+// 非零退出,绝不能再打印「next: pair」装作一切正常。
+func TestInstallRegistersServiceKilledDaemon(t *testing.T) {
+	inHome(t)
+	stubService(t, &service.RegisterError{
+		Err:       fmt.Errorf("launchctl bootstrap failed: exit status 5: Bootstrap failed: 5: Input/output error"),
+		WasLoaded: true,
+	}, "")
+
+	var stdout, stderr bytes.Buffer
+	if code := runInstall([]string{}, &stdout, &stderr); code != 1 {
+		t.Fatalf("打断在跑服务且未恢复应退出 1, exit = %d", code)
+	}
+	errOut := stderr.String()
+	if !strings.Contains(errOut, "error:") {
+		t.Fatalf("stderr 应以 error: 开头的报错行:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "devpilot-hook service install") {
+		t.Fatalf("报错应带恢复命令:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "Input/output error") {
+		t.Fatalf("报错应包含根因:\n%s", errOut)
+	}
+	if out := stdout.String(); strings.Contains(out, "next: devpilot-hook pair") {
+		t.Fatalf("守护进程已死,不应再打印 next: pair:\n%s", out)
+	}
+}
+
+// TestInstallRegisterSuccessLine 注册成功:确认行走 stdout。
+func TestInstallRegisterSuccessLine(t *testing.T) {
+	inHome(t)
+	stubService(t, nil, "")
+
+	var stdout, stderr bytes.Buffer
+	if code := runInstall([]string{}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, stderr: %s", code, stderr.String())
+	}
+	if out := stdout.String(); !strings.Contains(out, "registered auto-start service") {
+		t.Fatalf("缺少注册确认行:\n%s", out)
 	}
 }
 

@@ -278,6 +278,13 @@ func (e *Engine) startBypassWatch(ctx context.Context) {
 	}()
 }
 
+// bypassIfaceName 当前 bypass 绑定的接口名（未绑定返回空串）。
+func (e *Engine) bypassIfaceName() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.bypassIface
+}
+
 // detectFakeIP 默认的 fake-ip TUN 在场判定：任一接口地址落在 198.18/15。
 // 与 iOS 端 LANProbePolicy.hasFakeIPTunnel 同判据。
 func (e *Engine) detectFakeIP() bool {
@@ -440,7 +447,9 @@ func (e *Engine) HandleOffer(sig wire.P2PSignal) {
 
 	// 回 answer：hook 候选 + sshd 指纹（手机端 HostRecord 绑定依据）
 	mappings := e.latestMappings()
-	addrs, _ := pkgdirect.Collect(h, mappings)
+	addrs, stunNotes := pkgdirect.Collect(h, mappings)
+	e.log.Info("direct: answer assembled", "addrs", len(addrs), "mappings", len(mappings),
+		"stun", stunNotes, "iface", e.bypassIfaceName())
 	answer := pkgdirect.Signal{
 		Version:         pkgdirect.SignalVersion,
 		Phase:           pkgdirect.PhaseAnswer,

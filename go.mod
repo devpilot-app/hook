@@ -2,10 +2,7 @@ module github.com/devpilot-app/hook
 
 go 1.26.0
 
-require (
-	github.com/coder/websocket v1.8.13
-	github.com/devpilot-app/apns v0.13.0
-)
+require github.com/devpilot-app/apns v0.13.0
 
 require (
 	github.com/libp2p/go-libp2p v0.52.0

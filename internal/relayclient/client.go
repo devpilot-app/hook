@@ -8,6 +8,10 @@
 // 稳定 30s 才重置。日志短语（connected to relay / relay connection lost,
 // reconnecting soon / received decision from phone）是排障手册的 grep 锚点，
 // 改造时不得改写。
+//
+// 传输自愈（2026-12-06 fake-ip TUN 案例，机制详见 transport.go）：每个连接
+// 周期一个全新 HTTP 客户端（死连接不跨周期存活）+ TCP keepalive 5s/3s×3 +
+// h2 PING 健康检查 + 链路本地地址消失即刻重建（errLocalAddrGone，不退避）。
 package relayclient
 
 import (
@@ -19,6 +23,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -69,9 +74,25 @@ type Config struct {
 	BackoffMax   time.Duration
 	WaitTimeout  time.Duration
 	BatchSize    int
-	// HTTPClient 便于测试注入假 relay 客户端。
+	// HTTPClient 便于测试注入假 relay 客户端。注入时不按周期回收（连接池
+	// 归注入方管理），地址监视与内置传输自愈也不生效（无拨号捕获）。
 	HTTPClient *http.Client
 	Now        func() time.Time
+	// —— 传输自愈缝（2026-12-06 fake-ip TUN 案例）。零值 = 生产行为。——
+	// InterfaceAddrs 注入接口表读取（本地地址监视用）；nil = net.InterfaceAddrs。
+	InterfaceAddrs func() ([]net.Addr, error)
+	// NetWatchInterval 地址监视节拍；0 = 1s；负值关闭监视。
+	NetWatchInterval time.Duration
+	// DialTimeout 拨号超时；0 = 15s。
+	DialTimeout time.Duration
+	// NewHTTPClient 注入每周期客户端工厂；nil = 内置工厂（全新连接池 +
+	// keepalive 5s/3s×3 + h2 PING 健康检查 + 拨号捕获，周期结束回收）。
+	NewHTTPClient func() *http.Client
+	// h2 健康检查定尺缝（同包测试覆盖短值）；0 = 15s 发 PING / 10s 判死。
+	h2SendPingTimeout time.Duration
+	h2PingTimeout     time.Duration
+	// TLS 校验跳过缝（同包 h2 测试服的自签证书）；生产恒 false。
+	tlsInsecureSkipVerify bool
 }
 
 // Status 是可观测状态。JSON 键不变——gateway /v1/status 与排障手册靠它。
@@ -95,6 +116,12 @@ type Client struct {
 	lastSeenOK  time.Time
 	seenFeatures []string
 	inFlight    map[string]bool
+
+	// —— 连接周期态（beginCycle/endCycle 维护）——
+	cli             *http.Client            // 当前周期的客户端（周期外为 nil）
+	cycleCancel     context.CancelCauseFunc // 当前周期取消函数（errLocalAddrGone 走快速重建）
+	cycleAddrs      []net.Addr              // 本周期拨号捕获的链路本地地址
+	firstDialLogged bool                    // 周期内 via= 诊断日志只打首拨
 }
 
 // New 校验配置并创建客户端。
@@ -120,17 +147,8 @@ func New(cfg Config) (*Client, error) {
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = DefaultBatchSize
 	}
-	if cfg.HTTPClient == nil {
-		// Timeout 必须盖住服务端的挂起窗（WaitTimeout）再加余量——长轮询
-		// 请求占用连接的最坏时长是服务端挂起窗；204 超时是正常路径不是错误。
-		cfg.HTTPClient = &http.Client{
-			Timeout: cfg.WaitTimeout + dialTimeout,
-			Transport: &http.Transport{
-				ForceAttemptHTTP2: true,
-				IdleConnTimeout:   90 * time.Second,
-			},
-		}
-	}
+	// HTTPClient 为 nil 时不再建进程级共享客户端——改由 beginCycle 每周期
+	// 经内置工厂新建（死连接不跨周期存活，见 transport.go 包注释）。
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -163,14 +181,31 @@ func (c *Client) Status() Status {
 }
 
 // Run 阻塞运行重连循环，直到 ctx 取消。退避参数与日志短语与原 WSS 客户端
-// 逐字一致（排障手册 grep 锚点）。
+// 逐字一致（排障手册 grep 锚点）。附带本地地址监视：链路本地地址从接口表
+// 消失（fake-ip TUN 拆除 / DHCP 换址）时取消在飞周期、不退避立即重建。
 func (c *Client) Run(ctx context.Context) error {
 	backoff := c.cfg.BackoffMin
+	watchCtx, watchStop := context.WithCancel(ctx)
+	defer watchStop()
+	go c.watchLocalAddrs(watchCtx)
 	for {
 		started := c.cfg.Now()
-		err := c.runOnce(ctx)
+		cycleCtx, cycleCancel := context.WithCancelCause(ctx)
+		c.mu.Lock()
+		c.cycleCancel = cycleCancel
+		c.mu.Unlock()
+		err := c.runOnce(cycleCtx)
+		cycleCancel(nil)
+		c.mu.Lock()
+		c.cycleCancel = nil
+		c.mu.Unlock()
 		if ctx.Err() != nil {
 			return nil
+		}
+		// 地址监视取消的周期：runOnce 返回的是包装后的 context.Canceled，
+		// 对外（日志/LastError）统一换成哨兵错误便于辨认。
+		if errors.Is(context.Cause(cycleCtx), errLocalAddrGone) {
+			err = errLocalAddrGone
 		}
 		c.setDisconnected(err)
 
@@ -178,12 +213,17 @@ func (c *Client) Run(ctx context.Context) error {
 		if c.cfg.Now().Sub(started) > 30*time.Second {
 			backoff = c.cfg.BackoffMin
 		}
-		wait := jitter(backoff)
-		c.log.Warn("relay connection lost, reconnecting soon", "err", err, "retry_in", wait)
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(wait):
+		if errors.Is(err, errLocalAddrGone) {
+			// 接口表已换，退避只会白等——立即重建（retry_in=0 进日志便于对账）。
+			c.log.Warn("relay connection lost, reconnecting soon", "err", err, "retry_in", time.Duration(0))
+		} else {
+			wait := jitter(backoff)
+			c.log.Warn("relay connection lost, reconnecting soon", "err", err, "retry_in", wait)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(wait):
+			}
 		}
 		backoff *= 2
 		if backoff > c.cfg.BackoffMax {
@@ -193,16 +233,12 @@ func (c *Client) Run(ctx context.Context) error {
 }
 
 // runOnce 是一个「连接周期」：发送者 + 等待者两条协程，任一失败整体退场
-// 交还给 Run 的退避循环（与原 WSS 的 read/write 双协程收敛同构）。
+// 交还给 Run 的退避循环（与原 WSS 的 read/write 双协程收敛同构）。周期级
+// HTTP 客户端在此创建与回收——死连接不跨周期存活。
 func (c *Client) runOnce(ctx context.Context) error {
+	cli := c.beginCycle()
+	defer c.endCycle(cli)
 	c.log.Info("connected to relay", "url", c.cfg.RelayURL)
-	c.mu.Lock()
-	c.status.Connected = true
-	c.status.LastError = ""
-	c.status.LastConnectedAt = c.cfg.Now().Unix()
-	c.seenFeatures = nil // 连接周期重置：能力位变化只在新周期首拍回调
-	c.inFlight = make(map[string]bool) // 未确认的事件在新周期重发（原 WSS 同款）
-	c.mu.Unlock()
 
 	connCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -308,7 +344,7 @@ func (c *Client) postEvents(ctx context.Context, batch []wire.Envelope) error {
 // （Stage 2a 前的版本），LastError 固定话术便于 doctor 与排障辨认。
 func (c *Client) waiterLoop(ctx context.Context) error {
 	for {
-		reqCtx, cancel := context.WithTimeout(ctx, c.cfg.WaitTimeout+dialTimeout)
+		reqCtx, cancel := context.WithTimeout(ctx, requestBudgetFor(c.cfg))
 		u, err := endpointURL(c.cfg.RelayURL, "/v1/daemon/wait")
 		if err != nil {
 			cancel()
@@ -322,7 +358,7 @@ func (c *Client) waiterLoop(ctx context.Context) error {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.Credential)
 		req.URL.RawQuery = "timeout=" + strconv.FormatInt(int64(c.cfg.WaitTimeout/time.Second), 10)
 
-		resp, err := c.cfg.HTTPClient.Do(req)
+		resp, err := c.currentClient().Do(req)
 		if err != nil {
 			cancel()
 			if ctx.Err() != nil {
@@ -452,7 +488,7 @@ func (c *Client) doPost(ctx context.Context, path string, body []byte) (int, []b
 	}
 	req.Header.Set("Authorization", "Bearer "+c.cfg.Credential)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.cfg.HTTPClient.Do(req)
+	resp, err := c.currentClient().Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return 0, nil, ctx.Err()

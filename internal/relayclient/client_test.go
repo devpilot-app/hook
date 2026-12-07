@@ -47,10 +47,11 @@ type fakeRelay struct {
 	eventsStatus  int            // 默认 200；500 模拟持续传输失败
 	failFirst     atomic.Bool    // 只失败第一个 events 批次(重发用例)
 	eventAttempts atomic.Int32   // 含失败的上报尝试数(重发断言用)
-	waitStatus    int            // 默认按剧本；非 0 强制（404 用例）
-	waitCount     atomic.Int32
-	waitScript    []wire.WaitResponse
-	authenticated bool
+	waitStatus      int            // 默认按剧本；非 0 强制（404 用例）
+	waitCount       atomic.Int32
+	waitScript      []wire.WaitResponse
+	featuresPayload []string // /v1/features 端点的应答（nil = 空能力位）
+	authenticated   bool
 
 	eventsSeen chan struct{}
 	ackSeen    chan struct{}
@@ -122,6 +123,9 @@ func (f *fakeRelay) serve(t *testing.T) *httptest.Server {
 			}
 			f.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
+		case "/v1/features":
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(wire.FeaturesResponse{Features: f.featuresPayload, ServerTS: 1})
 		case "/v1/daemon/acks":
 			var req wire.AcksRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -340,6 +344,45 @@ func TestFeaturesDedupedAcrossWaits(t *testing.T) {
 	case f := <-featureCalls:
 		t.Fatalf("回调次数超预期: %v", f)
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// TestFeaturesFetchedAtCycleStart 周期初主动拉能力位：relay 只在 wait 有
+// 内容时随行 features，安静期 204——不主动拉，新起的 daemon 收不到能力位，
+// STUN 保活不启动、直连无公网映射（2026-12-07 真机：重启后立即打洞必败）。
+func TestFeaturesFetchedAtCycleStart(t *testing.T) {
+	wal := openWAL(t)
+	fake := newFakeRelay()
+	fake.featuresPayload = []string{"direct", "stun=relay.example.com:443"} // wait 全 204，features 只能来自周期初拉取
+	srv := fake.serve(t)
+	defer srv.Close()
+
+	featureCalls := make(chan []string, 4)
+	client, err := New(Config{
+		RelayURL: srv.URL, Credential: credential, DaemonID: "dd_test",
+		WAL: wal, Registry: event.NewRegistry(),
+		OnFeatures: func(f []string) { featureCalls <- f },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = client.Run(ctx) }()
+
+	select {
+	case f := <-featureCalls:
+		if len(f) != 2 || f[0] != "direct" {
+			t.Fatalf("features 不符: %v", f)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("周期初拉取未派发 features")
+	}
+	// 同值去重：短窗内不得重复回调
+	select {
+	case f := <-featureCalls:
+		t.Fatalf("features 不应重复派发: %v", f)
+	case <-time.After(500 * time.Millisecond):
 	}
 }
 

@@ -247,10 +247,57 @@ func (c *Client) runOnce(ctx context.Context) error {
 	go func() { errCh <- c.senderLoop(connCtx) }()
 	go func() { errCh <- c.waiterLoop(connCtx) }()
 
+	// 能力位主动拉取：relay 只在 wait 有内容（200）时随行 features，安静期
+	// 全是 204——新起的 daemon 可能长期收不到 features，STUN 保活不启动、
+	// 直连无公网映射（2026-12-07 真机：重启后立即打洞必败）。每个周期主动
+	// GET /v1/features 一次（限流 30/min，周期 ~25s 合 ~2.4/min）；与 wait
+	// 随行的 features 走同一份去重。
+	if c.cfg.OnFeatures != nil {
+		go c.fetchFeatures(connCtx)
+	}
+
 	err := <-errCh
 	cancel()
 	<-errCh
 	return err
+}
+
+// fetchFeatures 周期初主动拉取能力位并派发（带 per-cycle 去重，与 wait
+// 随行的同源）。任何失败静默跳过——下一周期再试；wait 随行的 features
+// 仍是兜底路径。
+func (c *Client) fetchFeatures(ctx context.Context) {
+	u, err := endpointURL(c.cfg.RelayURL, "/v1/features")
+	if err != nil {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+c.cfg.Credential)
+	resp, err := c.currentClient().Do(req)
+	if err != nil {
+		return
+	}
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var fr wire.FeaturesResponse
+	if err := json.Unmarshal(data, &fr); err != nil || len(fr.Features) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if slices.Equal(fr.Features, c.seenFeatures) {
+		c.mu.Unlock()
+		return
+	}
+	c.seenFeatures = fr.Features
+	c.mu.Unlock()
+	c.cfg.OnFeatures(fr.Features)
 }
 
 // senderLoop 负责补发 WAL（连接建立即清一遍，之后随 wake 逐批上报）。

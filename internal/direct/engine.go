@@ -278,6 +278,14 @@ func (e *Engine) startBypassWatch(ctx context.Context) {
 	}()
 }
 
+// headStrs 取前 n 个字符串（诊断日志截断用）。
+func headStrs(list []string, n int) []string {
+	if len(list) > n {
+		return list[:n]
+	}
+	return list
+}
+
 // bypassIfaceName 当前 bypass 绑定的接口名（未绑定返回空串）。
 func (e *Engine) bypassIfaceName() string {
 	e.mu.Lock()
@@ -448,8 +456,10 @@ func (e *Engine) HandleOffer(sig wire.P2PSignal) {
 	// 回 answer：hook 候选 + sshd 指纹（手机端 HostRecord 绑定依据）
 	mappings := e.latestMappings()
 	addrs, stunNotes := pkgdirect.Collect(h, mappings)
+	hostAddrs := h.Addrs()
 	e.log.Info("direct: answer assembled", "addrs", len(addrs), "mappings", len(mappings),
-		"stun", stunNotes, "iface", e.bypassIfaceName())
+		"stun", stunNotes, "iface", e.bypassIfaceName(),
+		"host_addrs", len(hostAddrs), "host_addrs_head", headStrs(hostAddrs, 3))
 	answer := pkgdirect.Signal{
 		Version:         pkgdirect.SignalVersion,
 		Phase:           pkgdirect.PhaseAnswer,

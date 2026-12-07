@@ -81,10 +81,12 @@ type Engine struct {
 	window  map[string]time.Time // peer ID → 窗口到期时刻
 	started bool
 
-	// —— 身份与端口（引擎生命周期恒定）——重建 host 复用二者：peer ID 换
-	// = 手机侧已知主机绑定全部失效（正确性事故）；端口换 = 通告候选漂移。
+	// —— 身份（引擎生命周期恒定）——重建 host 复用：peer ID 换 = 手机侧
+	// 已知主机绑定全部失效（正确性事故）。端口每次构建新探：**同端口重建
+	// + 绑接口会让 QUIC 传输的地址整个消失（Addrs 只剩 TCP，无打洞候选）**
+	// ——同端口 close→rebuild 尖刺实证，换端口全绿（2026-12-07）。端口变化
+	// 无害：候选随 answer 动态下发，NAT 映射本就随 socket 重建重探。
 	privKey crypto.PrivKey
-	udpPort int
 
 	// —— bypass 态（fake-ip TUN 监视维护；mu 保护）——
 	bypassActive   bool
@@ -121,15 +123,6 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 		e.privKey = priv
 	}
-	if e.udpPort == 0 {
-		c, err := net.ListenPacket("udp", "0.0.0.0:0")
-		if err != nil {
-			e.mu.Unlock()
-			return fmt.Errorf("direct: probe udp port: %w", err)
-		}
-		e.udpPort = c.LocalAddr().(*net.UDPAddr).Port
-		_ = c.Close()
-	}
 	e.mu.Unlock()
 
 	if err := e.buildAndServe(ctx, 0, ""); err != nil {
@@ -152,10 +145,18 @@ func (e *Engine) Start(ctx context.Context) error {
 }
 
 // buildAndServe 构建一个 host 并挂流服务。ifaceIdx != 0 = 绑物理接口（绕
-// fake-ip TUN）；首启与重建共用本路径。started 在此置位。
+// fake-ip TUN）；首启与重建共用本路径。started 在此置位。每次构建探新
+// UDP 端口（同端口重建 + 绑接口 = QUIC 地址消失，见字段注释）。
 func (e *Engine) buildAndServe(ctx context.Context, ifaceIdx int, ifaceName string) error {
+	c, err := net.ListenPacket("udp", "0.0.0.0:0")
+	if err != nil {
+		return fmt.Errorf("direct: probe udp port: %w", err)
+	}
+	udpPort := c.LocalAddr().(*net.UDPAddr).Port
+	_ = c.Close()
+
 	h, err := pkgdirect.New(pkgdirect.Options{
-		UDPPort:        e.udpPort,
+		UDPPort:        udpPort,
 		PrivKey:        e.privKey,
 		Gater:          (*windowGater)(e),
 		BindIfaceIndex: ifaceIdx,

@@ -215,10 +215,11 @@ func waitForLocal(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Fatal("等待条件超时")
 }
 
-// TestEngineRebuildKeepsIdentityAndPort 重建复用身份与端口：peer ID 换 =
-// 手机侧已知主机绑定全部失效（正确性事故）；端口换 = 通告候选漂移。
-// 重建后新 host 的窗口/授权链路必须照常工作。
-func TestEngineRebuildKeepsIdentityAndPort(t *testing.T) {
+// TestEngineRebuildKeepsIdentity 重建复用身份：peer ID 换 = 手机侧已知主机
+// 绑定全部失效（正确性事故）。UDP 端口**允许变化**（同端口重建 + 绑接口
+// 会让 QUIC 地址消失——TCP-only 无打洞候选，2026-12-07 尖刺实证），候选随
+// answer 动态下发，端口漂移无害。重建后新 host 的窗口/授权链路必须照常。
+func TestEngineRebuildKeepsIdentity(t *testing.T) {
 	echoAddr := newEchoTCPServer(t)
 	engine := NewEngine(Options{
 		DaemonID: "dd_rebuild", SSHPort: portOf(echoAddr),
@@ -235,11 +236,9 @@ func TestEngineRebuildKeepsIdentityAndPort(t *testing.T) {
 	}
 	defer engine.Stop()
 
-	before := engine.Status()
-	pid, _ := before["peer_id"].(string)
-	port, _ := before["udp_port"].(int)
-	if pid == "" || port == 0 {
-		t.Fatalf("首启状态缺 peer_id/udp_port: %v", before)
+	pid, _ := engine.Status()["peer_id"].(string)
+	if pid == "" {
+		t.Fatalf("首启状态缺 peer_id: %v", engine.Status())
 	}
 
 	engine.rebuild(ctx, 0, "")
@@ -247,8 +246,8 @@ func TestEngineRebuildKeepsIdentityAndPort(t *testing.T) {
 	if after["peer_id"] != pid {
 		t.Fatalf("重建后 peer ID 不得变化: before=%v after=%v", pid, after["peer_id"])
 	}
-	if after["udp_port"] != port {
-		t.Fatalf("重建后 UDP 端口不得变化: before=%v after=%v", port, after["udp_port"])
+	if p, _ := after["udp_port"].(int); p == 0 {
+		t.Fatalf("重建后应有新 UDP 端口: %v", after)
 	}
 
 	// 新 host 的授权链路照常：新 offer 开窗 → authorize 放行
@@ -315,8 +314,16 @@ func TestEngineBypassToggleRebuilds(t *testing.T) {
 		t.Fatal("绑接口探测未被调用")
 	}
 	s := engine.Status()
-	if s["peer_id"] != pid || s["udp_port"] == 0 {
+	if s["peer_id"] != pid {
 		t.Fatalf("bypass 重建不得换身份: %v", s)
+	}
+	// 回归钉（2026-12-07 同端口重建事故）：重建后的 host 必须有可通告候选
+	// ——同端口 + 绑接口会让 QUIC 地址消失（TCP-only，Reachable=0）。
+	engine.mu.Lock()
+	h := engine.host
+	engine.mu.Unlock()
+	if h == nil || len(pkgdirect.ReachableAddrs(h)) == 0 {
+		t.Fatal("bypass 重建后候选为空——QUIC 地址消失回归")
 	}
 
 	// TUN 消失 → 回全接口

@@ -81,6 +81,23 @@ func TestIsFakeIPTunnelAddr(t *testing.T) {
 	}
 }
 
+// TestAddrIPHandlesDialAddrs 钉死 v0.12.2 的重连风暴：拨号捕获的本地地址
+// 是 *net.TCPAddr，addrIP 认不出会导致地址监视把每条连接都判成「消失」。
+func TestAddrIPHandlesDialAddrs(t *testing.T) {
+	tcp := &net.TCPAddr{IP: net.ParseIP("198.18.0.1"), Port: 64876}
+	if got := addrIP(tcp); got == nil || got.String() != "198.18.0.1" {
+		t.Fatalf("*net.TCPAddr 应解析出 IP，得到 %v", got)
+	}
+	udp := &net.UDPAddr{IP: net.ParseIP("192.168.1.1"), Port: 53}
+	if got := addrIP(udp); got == nil {
+		t.Fatal("*net.UDPAddr 应解析出 IP")
+	}
+	ipnet := &net.IPNet{IP: net.ParseIP("192.168.1.134"), Mask: net.CIDRMask(24, 32)}
+	if got := addrIP(ipnet); got == nil {
+		t.Fatal("*net.IPAddr/IPNet 应解析出 IP")
+	}
+}
+
 // ---- 每周期全新客户端 + 周期回收 ----
 
 type closeCountingTransport struct {

@@ -47,12 +47,18 @@ func isFakeIPTunnelAddr(ip net.IP) bool {
 	return v4[0] == 198 && v4[1] >= 18 && v4[1] <= 19
 }
 
-// addrIP 从 net.Addr 提取 IP（*net.IPNet / *net.IPAddr 都认）。
+// addrIP 从 net.Addr 提取 IP。接口表给 *net.IPNet（InterfaceAddrs），拨号
+// 捕获给 *net.TCPAddr（LocalAddr），DNS 形态给 *net.IPAddr——三者都要认，
+// 认不出返回 nil（调用方按「不可判」跳过，不得当作消失）。
 func addrIP(a net.Addr) net.IP {
 	switch v := a.(type) {
 	case *net.IPNet:
 		return v.IP
 	case *net.IPAddr:
+		return v.IP
+	case *net.TCPAddr:
+		return v.IP
+	case *net.UDPAddr:
 		return v.IP
 	default:
 		return nil
@@ -159,14 +165,22 @@ func (c *Client) watchLocalAddrs(ctx context.Context) {
 					assigned[ip.String()] = true
 				}
 			}
+			// 只对「解析得出 IP」的捕获地址做判定：解析不出（不可判）的
+			// 条目不得当作消失——误判会造成秒级重连风暴（v0.12.2 实证）。
 			alive := false
+			seen := 0
 			for _, a := range addrs {
-				if ip := addrIP(a); ip != nil && assigned[ip.String()] {
+				ip := addrIP(a)
+				if ip == nil {
+					continue
+				}
+				seen++
+				if assigned[ip.String()] {
 					alive = true
 					break
 				}
 			}
-			if !alive {
+			if seen > 0 && !alive {
 				c.cancelCycle(errLocalAddrGone)
 			}
 		}

@@ -5,6 +5,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -181,6 +183,134 @@ func portOf(addr string) int {
 		n = n*10 + int(c-'0')
 	}
 	return n
+}
+
+// waitForLocal 条件轮询（本包测试用；超时 Fatal）。
+func waitForLocal(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("等待条件超时")
+}
+
+// TestEngineRebuildKeepsIdentityAndPort 重建复用身份与端口：peer ID 换 =
+// 手机侧已知主机绑定全部失效（正确性事故）；端口换 = 通告候选漂移。
+// 重建后新 host 的窗口/授权链路必须照常工作。
+func TestEngineRebuildKeepsIdentityAndPort(t *testing.T) {
+	echoAddr := newEchoTCPServer(t)
+	engine := NewEngine(Options{
+		DaemonID: "dd_rebuild", SSHPort: portOf(echoAddr),
+		Logger: testLogger(t),
+		SSHFingerprints: func() []string { return []string{"SHA256:fp"} },
+		SendSignal:      func(wire.P2PSignal) error { return nil },
+		// 禁用 bypass 监视：本测试手动触发 rebuild
+		FakeIPWatchInterval: -1,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := engine.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer engine.Stop()
+
+	before := engine.Status()
+	pid, _ := before["peer_id"].(string)
+	port, _ := before["udp_port"].(int)
+	if pid == "" || port == 0 {
+		t.Fatalf("首启状态缺 peer_id/udp_port: %v", before)
+	}
+
+	engine.rebuild(ctx, 0, "")
+	after := engine.Status()
+	if after["peer_id"] != pid {
+		t.Fatalf("重建后 peer ID 不得变化: before=%v after=%v", pid, after["peer_id"])
+	}
+	if after["udp_port"] != port {
+		t.Fatalf("重建后 UDP 端口不得变化: before=%v after=%v", port, after["udp_port"])
+	}
+
+	// 新 host 的授权链路照常：新 offer 开窗 → authorize 放行
+	phone, err := pkgdirect.New(pkgdirect.Options{})
+	if err != nil {
+		t.Fatalf("phone host: %v", err)
+	}
+	defer func() { _ = phone.Close() }()
+	offer := pkgdirect.Signal{
+		Version: pkgdirect.SignalVersion, Phase: pkgdirect.PhaseOffer,
+		PeerID: phone.PeerID().String(), Addrs: phone.Addrs(), TS: 1,
+	}
+	text, _ := offer.Marshal()
+	engine.HandleOffer(wire.P2PSignal{
+		V: wire.Version, Kind: wire.KindP2PSignal, MsgID: "o2",
+		DaemonID: "dd", DeviceID: "dv", Body: text, TS: 1,
+	})
+	if !engine.authorize(phone.PeerID()) {
+		t.Fatal("重建后窗口应正常放行新 offer")
+	}
+}
+
+// TestEngineBypassToggleRebuilds fake-ip TUN 出现/消失 → 引擎重建绑/解绑，
+// 身份与端口贯穿不变（阶段②核心行为）。
+func TestEngineBypassToggleRebuilds(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("bypass 绑定仅 darwin 实现")
+	}
+	lo, err := net.InterfaceByName("lo0")
+	if err != nil {
+		t.Fatalf("lo0: %v", err)
+	}
+	echoAddr := newEchoTCPServer(t)
+	var tunOn atomic.Bool
+	var probeCalls atomic.Int32
+	engine := NewEngine(Options{
+		DaemonID: "dd_bypass", SSHPort: portOf(echoAddr),
+		Logger: testLogger(t),
+		SSHFingerprints: func() []string { return nil },
+		SendSignal:      func(wire.P2PSignal) error { return nil },
+		FakeIPDetect:    func() bool { return tunOn.Load() },
+		BindIfaceProbe: func() (int, string, error) {
+			probeCalls.Add(1)
+			return lo.Index, "lo0", nil // 绑回环：socket 级验证重建链路，不依赖外网
+		},
+		FakeIPWatchInterval: 20 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := engine.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer engine.Stop()
+
+	pid, _ := engine.Status()["peer_id"].(string)
+
+	// TUN 出现 → 重建绑接口
+	tunOn.Store(true)
+	waitForLocal(t, 3*time.Second, func() bool {
+		s := engine.Status()
+		return s["bypass_iface"] == "lo0"
+	})
+	if probeCalls.Load() < 1 {
+		t.Fatal("绑接口探测未被调用")
+	}
+	s := engine.Status()
+	if s["peer_id"] != pid || s["udp_port"] == 0 {
+		t.Fatalf("bypass 重建不得换身份: %v", s)
+	}
+
+	// TUN 消失 → 回全接口
+	tunOn.Store(false)
+	waitForLocal(t, 3*time.Second, func() bool {
+		_, ok := engine.Status()["bypass_iface"]
+		return !ok
+	})
+	if engine.Status()["peer_id"] != pid {
+		t.Fatal("回退重建仍不得换身份")
+	}
 }
 
 func testLogger(t *testing.T) *slog.Logger {

@@ -11,6 +11,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
+	manet "github.com/multiformats/go-multiaddr/net"
 )
 
 // Signal 是经信令通道（WSS p2p_signal，Stage 2/3 接线）交换的载荷本体。
@@ -53,7 +54,9 @@ func ParseSignal(text string) (*Signal, error) {
 	return &s, nil
 }
 
-// Target 把 Signal 转成拨号目标。
+// Target 把 Signal 转成拨号目标。对端候选里的 fake-ip 条目（198.18/15，
+// 代理 TUN 假地址）在此统一过滤——拨不中只会白耗打洞窗，两端共用本入口
+// 同时免疫。
 func (s *Signal) Target() (peer.AddrInfo, error) {
 	id, err := peer.Decode(s.PeerID)
 	if err != nil {
@@ -63,6 +66,9 @@ func (s *Signal) Target() (peer.AddrInfo, error) {
 	for _, a := range s.Addrs {
 		m, err := ma.NewMultiaddr(a)
 		if err != nil {
+			continue
+		}
+		if ip, err := manet.ToIP(m); err == nil && IsFakeIPTunnelIP(ip) {
 			continue
 		}
 		addrs = append(addrs, m)

@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -301,16 +302,33 @@ func (e *Engine) SetSendSignal(f func(wire.P2PSignal) error) {
 	e.opts.SendSignal = f
 }
 
-// SetSTUNServers 注入 STUN 服务器（relayclient 从 hello_ack features 提取，
-// 首个 hello_ack 到达时调用）。重复调用以最新为准并重启保活循环。
+// SetSTUNServers 注入 STUN 服务器（serve 接线 relayclient OnFeatures）。
+// relay 的 features 形如 ["direct", "stun=host:port"]——在此归一化：只留
+// stun= 条目并剥前缀。此前不做归一化是个被掩盖的潜伏 bug：裸 "direct" 与
+// 带前缀的条目一路进 keepalive，靠 fake-ip DNS 通配劫持「歪打正着」（怪
+// 域名解析成假地址、经代理转发到真 STUN，映射回来的是境外出口 IP——12-05
+// 记录的污染形态）；阶段② 的 scoped 解析器对怪域名如实失败，才暴露出来。
+// 重复调用以最新为准并重启保活循环。
 func (e *Engine) SetSTUNServers(servers []string) {
 	e.mu.Lock()
-	e.stunSrvs = servers
+	e.stunSrvs = normalizeSTUNSpecs(servers)
 	started := e.started
 	e.mu.Unlock()
-	if started && len(servers) > 0 {
+	if started && len(e.stunSrvs) > 0 {
 		e.startKeepalive(context.Background())
 	}
+}
+
+// normalizeSTUNSpecs 从能力位提取 STUN 服务器（"stun=host:port" →
+// "host:port"）；无前缀条目（如 "direct"）丢弃。
+func normalizeSTUNSpecs(features []string) []string {
+	var out []string
+	for _, f := range features {
+		if spec, ok := strings.CutPrefix(f, "stun="); ok && spec != "" {
+			out = append(out, spec)
+		}
+	}
+	return out
 }
 
 // startKeepalive 启动（或替换）STUN 保活循环。旧循环经 Stop 收敛，避免泄漏。

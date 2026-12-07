@@ -52,6 +52,9 @@ func TestEngineOfferToPipe(t *testing.T) {
 		Now:             func() time.Time { return now },
 		SSHFingerprints: func() []string { return []string{"SHA256:fakefp"} },
 		SendSignal:      func(s wire.P2PSignal) error { answers <- s; return nil },
+		// bypass 监视关掉：本机 TUN 开着时默认监视会把测试引擎重建绑到物理
+		// 网卡，同机回环路径的拨号进不了绑定 socket（2026-12-07 真机 TUN 实证）
+		FakeIPWatchInterval: -1,
 	})
 	ctx := context.Background()
 	if err := engine.Start(ctx); err != nil {
@@ -143,8 +146,9 @@ func TestEngineWindowExpiry(t *testing.T) {
 	engine := NewEngine(Options{
 		DaemonID: "dd_test_daemon", SSHPort: portOf(echoAddr),
 		Logger: testLogger(t), Now: func() time.Time { return clock },
-		SendSignal:  func(wire.P2PSignal) error { return nil },
+		SendSignal:      func(wire.P2PSignal) error { return nil },
 		SSHFingerprints: func() []string { return nil },
+		FakeIPWatchInterval: -1, // 同上：不受本机 TUN 状态影响
 	})
 	if err := engine.Start(context.Background()); err != nil {
 		t.Fatalf("engine start: %v", err)
@@ -183,6 +187,19 @@ func portOf(addr string) int {
 		n = n*10 + int(c-'0')
 	}
 	return n
+}
+
+// TestNormalizeSTUNSpecs relay 能力位归一化：剥 stun= 前缀、丢裸 "direct"。
+// 潜伏 bug 回归钉：不归一化时 scoped 解析器拿到怪域名如实失败 → bypass 下
+// 无公网映射 → 蜂窝侧无可拨候选（2026-12-07 真机实证）。
+func TestNormalizeSTUNSpecs(t *testing.T) {
+	got := normalizeSTUNSpecs([]string{"direct", "stun=relay.devpilot.app:443", "stun=1.2.3.4:3478", "other"})
+	if len(got) != 2 || got[0] != "relay.devpilot.app:443" || got[1] != "1.2.3.4:3478" {
+		t.Fatalf("归一化结果不符: %v", got)
+	}
+	if got := normalizeSTUNSpecs([]string{"direct", "stun="}); len(got) != 0 {
+		t.Fatalf("空 spec 应被丢弃: %v", got)
+	}
 }
 
 // waitForLocal 条件轮询（本包测试用；超时 Fatal）。

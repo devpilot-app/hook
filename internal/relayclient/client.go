@@ -442,11 +442,21 @@ func (c *Client) handleWaitResponse(data []byte) error {
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return fmt.Errorf("relayclient: bad wait response: %w", err)
 	}
-	if c.cfg.OnFeatures != nil && !slices.Equal(resp.Features, c.seenFeatures) {
+	// 能力位去重：比较与赋值必须同在锁内——fetchFeatures 协程会并发写
+	// seenFeatures（2026-12-08 review 实锤：锁外读是 data race，-race 可复现）。
+	// OnFeatures 仍在锁外调用（回调纪律：不持锁调回调，回调体慢不拖累 waiter）。
+	if c.cfg.OnFeatures != nil {
+		changed := false
+		var features []string
 		c.mu.Lock()
-		c.seenFeatures = resp.Features
+		if !slices.Equal(resp.Features, c.seenFeatures) {
+			c.seenFeatures = resp.Features
+			changed, features = true, resp.Features
+		}
 		c.mu.Unlock()
-		c.cfg.OnFeatures(resp.Features)
+		if changed {
+			c.cfg.OnFeatures(features)
+		}
 	}
 
 	var acks []wire.DecisionAck

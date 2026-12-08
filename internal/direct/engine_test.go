@@ -5,11 +5,14 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/devpilot-app/apns/pkg/wire"
 	pkgdirect "github.com/devpilot-app/hook/pkg/direct"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/pion/stun/v3"
 )
 
 // newEchoTCPServer 起回环 TCP echo（扮演 sshd 的字节回环；引擎管道的测试
@@ -109,8 +112,22 @@ func TestEngineOfferToPipe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hook target: %v", err)
 	}
-	if _, err := pkgdirect.Dial(ctx, phone, hookTarget, 8*time.Second); err != nil {
-		t.Fatalf("phone dial to hook: %v", err)
+	// 测试环境注意（2026-12-08 根治恒定 5s 时序 flake）：libp2p 对含本地地址
+	// 的拨号整体用 defaultDialTimeoutLocal=5s，且 Connect 要等**全部**候选
+	// 拨完才返回——hook 在本机通告多条 v6 临时地址时，拨不通的那些会把它
+	// 拖到 5s 边缘（基线此测试恒定耗时 5.07s，时序稍变即红；生产候选全在
+	// 公网，无此形态）。本测试要验的是「连接建立后的流 + 管道」，所以拨号
+	// 只要求尽快拿到**一条**可用连接：短超时重试，拿到即走。
+	var conn network.Conn
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, err := pkgdirect.Dial(ctx, phone, hookTarget, 1500*time.Millisecond); err == nil {
+			conn = c
+			break
+		}
+	}
+	if conn == nil {
+		t.Fatal("phone dial to hook: no connection within 8s")
 	}
 
 	// 开流：窗口校验放行（offer 已开窗）→ 管道到假 sshd → 字节往返
@@ -254,4 +271,89 @@ func TestEngineStartBuildsHost(t *testing.T) {
 func testLogger(t *testing.T) *slog.Logger {
 	t.Helper()
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// newLocalSTUNResponder 在回环起一个最小 STUN Binding 响应器（internal 包
+// 引用不到 pkg/direct 的测试助手）。返回 "host:port"。
+func newLocalSTUNResponder(t *testing.T) *net.UDPAddr {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("stun responder listen: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, addr, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var m stun.Message
+			m.Raw = append([]byte(nil), buf[:n]...)
+			if m.Decode() != nil || m.Type != stun.BindingRequest {
+				continue
+			}
+			ua, ok := addr.(*net.UDPAddr)
+			if !ok {
+				continue
+			}
+			out, err := stun.Build(
+				stun.NewTransactionIDSetter(m.TransactionID),
+				stun.BindingSuccess,
+			)
+			if err != nil {
+				continue
+			}
+			xor := stun.XORMappedAddress{IP: ua.IP, Port: ua.Port}
+			if xor.AddTo(out) != nil {
+				continue
+			}
+			_, _ = conn.WriteTo(out.Raw, addr)
+		}
+	}()
+	return conn.LocalAddr().(*net.UDPAddr)
+}
+
+// TestSetSTUNServersConcurrentWithKeepalive 回归钉（2026-12-08 review 实锤）：
+// SetSTUNServers 在锁内整体替换 stunSrvs；startKeepalive 必须在锁内读它。
+// 此前 startKeepalive 解锁后才拷贝切片（bypass 清理时把锁边界改坏——原版
+// 是锁内取的），与本测试同形态的并发下 -race 报 engine.go DATA RACE。
+// 用可达的本地 STUN 响应器，避免探测超时拖慢测试。
+func TestSetSTUNServersConcurrentWithKeepalive(t *testing.T) {
+	stun := newLocalSTUNResponder(t)
+	echo := newEchoTCPServer(t)
+	engine := NewEngine(Options{DaemonID: "dd_race", SSHPort: portOf(echo), Logger: testLogger(t),
+		SSHFingerprints: func() []string { return nil }, SendSignal: func(wire.P2PSignal) error { return nil }})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := engine.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer engine.Stop()
+
+	spec := "stun=" + stun.String()
+	var wg sync.WaitGroup
+	for i := 0; i < 30; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); engine.SetSTUNServers([]string{spec}) }()
+		go func() { defer wg.Done(); engine.startKeepalive(ctx) }()
+	}
+	wg.Wait()
+
+	// 收敛后状态自洽：STUN 列表 = 归一化后的那一条，且映射最终能探到
+	engine.mu.Lock()
+	got := append([]string(nil), engine.stunSrvs...)
+	engine.mu.Unlock()
+	if len(got) != 1 || got[0] != stun.String() {
+		t.Fatalf("并发后 stunSrvs 应为 [%s]，得 %v", stun.String(), got)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if s := engine.Status(); s["public_mapping"] != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("并发后 STUN 保活未产出映射")
 }

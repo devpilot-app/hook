@@ -2,6 +2,8 @@ package relayclient
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -488,4 +490,47 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("等待条件超时")
+}
+
+// TestFeaturesDedupAcrossConcurrentPaths 回归钉（2026-12-08 review 实锤）：
+// fetchFeatures（周期初主动拉）与 handleWaitResponse（wait 随行）是两条并发
+// 路径，共用 seenFeatures 去重。此前 handleWaitResponse 在锁外读该字段——
+// -race 报 client.go DATA RACE。本测试同时钉两件事：无竞态；同一份
+// features 经两条路径并发到达时 OnFeatures 恰好触发一次（去重不被竞态击穿）。
+func TestFeaturesDedupAcrossConcurrentPaths(t *testing.T) {
+	var calls atomic.Int32
+	last := make(chan []string, 64)
+	c := &Client{
+		cfg: Config{OnFeatures: func(f []string) { calls.Add(1); last <- f }},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	payload := []byte(`{"server_ts":1,"features":["direct","stun=relay.example.com:443"]}`)
+
+	// 预置 seenFeatures = 同值（模拟 fetchFeatures 已先到）
+	c.mu.Lock()
+	c.seenFeatures = []string{"direct", "stun=relay.example.com:443"}
+	c.mu.Unlock()
+
+	// 并发：waiter 路径读 + fetchFeatures 路径的「同值早退」写形态
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = c.handleWaitResponse(payload) }()
+		go func() {
+			defer wg.Done()
+			c.mu.Lock()
+			c.seenFeatures = []string{"direct", "stun=relay.example.com:443"}
+			c.mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("同值 features 不得触发回调（去重被竞态击穿）：触发了 %d 次", n)
+	}
+
+	// 值变化时恰好触发一次
+	_ = c.handleWaitResponse([]byte(`{"server_ts":2,"features":["direct","stun=other:443"]}`))
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("值变化应恰好触发一次 OnFeatures，实际 %d 次", n)
+	}
 }

@@ -144,9 +144,9 @@ func (e *Engine) buildAndServe(ctx context.Context) error {
 	e.started = true
 	e.mu.Unlock()
 
-	if len(e.stunSrvs) > 0 {
-		e.startKeepalive(ctx)
-	}
+	// 无条件进入：startKeepalive 在锁内读 stunSrvs 并处理空列表（此前这里
+	// 的锁外 len(e.stunSrvs) 是 data race）。
+	e.startKeepalive(ctx)
 	return nil
 }
 
@@ -174,9 +174,9 @@ func (e *Engine) SetSendSignal(f func(wire.P2PSignal) error) {
 func (e *Engine) SetSTUNServers(servers []string) {
 	e.mu.Lock()
 	e.stunSrvs = normalizeSTUNSpecs(servers)
-	started := e.started
+	started, n := e.started, len(e.stunSrvs)
 	e.mu.Unlock()
-	if started && len(e.stunSrvs) > 0 {
+	if started && n > 0 {
 		e.startKeepalive(context.Background())
 	}
 }
@@ -195,15 +195,15 @@ func normalizeSTUNSpecs(features []string) []string {
 
 // startKeepalive 启动（或替换）STUN 保活循环。旧循环经 Stop 收敛，避免泄漏。
 func (e *Engine) startKeepalive(ctx context.Context) {
+	// stunSrvs 的读取必须在锁内：SetSTUNServers 在锁内整体替换该切片，
+	// 与本函数的拷贝并发即 data race（2026-12-08 review 实锤——bypass 清理
+	// 时把锁边界改坏，原版 servers 是锁内取的）。
 	e.mu.Lock()
 	old := e.ka
 	h := e.host
-	e.mu.Unlock()
-	if h == nil {
-		return
-	}
 	servers := append([]string(nil), e.stunSrvs...)
-	if len(servers) == 0 {
+	e.mu.Unlock()
+	if h == nil || len(servers) == 0 {
 		return
 	}
 	if old != nil {

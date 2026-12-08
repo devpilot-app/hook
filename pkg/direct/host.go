@@ -13,12 +13,14 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	// 别名：与 quic-go 的包名 quic 冲突，显式分开（尖刺踩过）
 	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
 	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
-	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/quic-go/quic-go"
+	ratelimit "github.com/libp2p/go-libp2p/x/rate"
 	ma "github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
 )
@@ -174,6 +176,26 @@ func New(opts Options) (*Host, error) {
 	if opts.Gater != nil {
 		libp2pOpts = append(libp2pOpts, libp2p.ConnectionGater(opts.Gater))
 	}
+	// 连接速率限制必须关（2026-12-08 真机实证）：libp2p 默认按源 /56 做
+	// token bucket（burst 16、之后 0.2/s = 5s 回 1 个）——防「同一 /56 扫端口」
+	// 的 DoS 防护。打洞场景精准踩中：对端一台机器通告 6 条临时 v6（同一 /56）、
+	// 每拍全拨 → 3 拍打光 burst → 之后每拍 6 次里拒 5 次（桥日志 168 次
+	// `rate limit exceeded`，**拨号端本地错误，包根本没发出**）。同 LAN 靠
+	// burst 冷启动侥幸命中，跨网需要多拍重叠几乎必败。点对点打洞没有扫端口
+	// 面（对端地址来自 relay 鉴权的信令，另有窗口 TTL + gater 把关），关掉对
+	// 安全模型零影响。内存/FD 的系统级保护保留默认值。
+	rcmgrOpts := []rcmgr.Option{
+		rcmgr.WithConnRateLimiters(&ratelimit.Limiter{}), // 零值 = 不限速
+		rcmgr.WithMetricsDisabled(),
+	}
+	rm, err := rcmgr.NewResourceManager(
+		rcmgr.NewFixedLimiter(rcmgr.DefaultLimits.AutoScale()),
+		rcmgrOpts...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("direct: resource manager: %w", err)
+	}
+	libp2pOpts = append(libp2pOpts, libp2p.ResourceManager(rm))
 
 	h, err := libp2p.New(libp2pOpts...)
 	if err != nil {

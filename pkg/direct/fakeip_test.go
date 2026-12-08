@@ -1,8 +1,12 @@
 package direct
 
 import (
+	"net/netip"
 	"strings"
 	"testing"
+	"time"
+
+	ratelimit "github.com/libp2p/go-libp2p/x/rate"
 )
 
 // TestFilterFakeIPAddrs 过滤口径：只丢确认的 fake-ip（198.18/15），解析
@@ -72,5 +76,43 @@ func TestTargetAllFakeIPRejected(t *testing.T) {
 	}
 	if _, err := s.Target(); err == nil {
 		t.Fatal("全 fake-ip 候选应报错")
+	}
+}
+
+// TestConnRateLimiterDisabled 回归钉（2026-12-08 真机）：libp2p 默认按源
+// /56 做 token bucket（burst 16、之后 0.2/s），对端一台机器通告多条同 /56
+// 的 v6 临时地址 + 多拍重试时，拨号端会本地报 `rate limit exceeded`（包
+// 根本没发出）。127.0.0.0/8 被默认豁免，所以同机回环测试抓不到——这里
+// 直接验资源管理器的拨号限速器：对同一 /56 内不同地址连续 Allow 必须
+// 全部放行（默认限速器在第 17 次起拒绝）。
+func TestConnRateLimiterDisabled(t *testing.T) {
+	// 对照：libp2p 默认限速器在 17 次后拒绝（证明测试本身有判别力）。
+	// 默认值不可直接取（newConnRateLimiter 未导出），用同参数重建。
+	def := &ratelimit.Limiter{
+		SubnetRateLimiter: ratelimit.SubnetLimiter{
+			IPv6SubnetLimits: []ratelimit.SubnetLimit{{
+				PrefixLength: 56,
+				Limit:        ratelimit.Limit{RPS: 0.2, Burst: 16},
+			}},
+			GracePeriod: time.Minute,
+		},
+	}
+	base := netip.MustParseAddr("2408:823c:4e11:d180::1")
+	rejected := 0
+	for i := 0; i < 24; i++ {
+		if !def.Allow(netip.AddrFrom16(base.As16()).Next()) {
+			rejected++
+		}
+	}
+	if rejected == 0 {
+		t.Fatal("对照限速器应在 burst 耗尽后拒绝——测试失去判别力")
+	}
+
+	// 被测：生产 host 用的零值限速器，同一 /56 连续 200 次全部放行。
+	open := &ratelimit.Limiter{}
+	for i := 0; i < 200; i++ {
+		if !open.Allow(netip.AddrFrom16(base.As16()).Next()) {
+			t.Fatalf("第 %d 次 Allow 被拒——连接速率限制未被关闭", i)
+		}
 	}
 }

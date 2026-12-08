@@ -213,7 +213,7 @@ func (c *Client) beginCycle() *http.Client {
 	c.status.Connected = true
 	c.status.LastError = ""
 	c.status.LastConnectedAt = c.cfg.Now().Unix()
-	c.seenFeatures = nil            // 连接周期重置：能力位变化只在新周期首拍回调
+	c.seenFeatures = nil               // 连接周期重置：能力位变化只在新周期首拍回调
 	c.inFlight = make(map[string]bool) // 未确认的事件在新周期重发（原 WSS 同款）
 	c.mu.Unlock()
 	return cli

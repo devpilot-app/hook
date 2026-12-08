@@ -41,26 +41,30 @@ import (
 // 心跳与退避默认值。Connected 的判定窗口要盖住一个 wait 挂起周期
 // （WaitTimeout 25s）再加余量。
 const (
-	DefaultWaitTimeout  = 25 * time.Second
-	DefaultBatchSize    = 100
-	DefaultBackoffMin   = time.Second
-	DefaultBackoffMax   = 30 * time.Second
-	signalTimeout       = 10 * time.Second
-	ackTimeout          = 10 * time.Second
-	dialTimeout         = 15 * time.Second
-	connectedWindow     = 35 * time.Second
+	DefaultWaitTimeout = 25 * time.Second
+	DefaultBatchSize   = 100
+	DefaultBackoffMin  = time.Second
+	DefaultBackoffMax  = 30 * time.Second
+	signalTimeout      = 10 * time.Second
+	ackTimeout         = 10 * time.Second
+	dialTimeout        = 15 * time.Second
+	connectedWindow    = 35 * time.Second
+	// minFeaturesInterval 两次主动拉取 /v1/features 的最小间隔。relay 限流
+	// 30/min/daemon，429 计入 banGuard；5s 把上限钉在 12/min——比正常节奏
+	// （25s 一拍）密 5 倍，仍留足裕量。
+	minFeaturesInterval = 5 * time.Second
 	errUnsupportedRelay = "relay does not support HTTP transport (needs relay >= v0.9)"
 )
 
 // Config 是客户端配置。OnP2PSignal 的回调纪律不变：不要阻塞——waiter 循环
 // 里 off-loop 派发，回调体慢不拖累决策链路。
 type Config struct {
-	RelayURL     string
-	Credential   string
-	DaemonID     string
-	WAL          *queue.WAL
-	Registry     *event.Registry
-	Logger       *slog.Logger
+	RelayURL   string
+	Credential string
+	DaemonID   string
+	WAL        *queue.WAL
+	Registry   *event.Registry
+	Logger     *slog.Logger
 	// OnP2PSignal 收到手机的直连信令（offer）时的回调（serve 接线到直连
 	// 引擎）。nil = 信令静默丢弃。
 	OnP2PSignal func(wire.P2PSignal)
@@ -69,11 +73,11 @@ type Config struct {
 	// wait 响应每轮随行 features，不去重会每 25s 重启一次 STUN 保活循环
 	// （SetSTUNServers 的旧循环 Stop→重建）；去重窗 = 连接周期（与 WSS 时代
 	// hello_ack 每次重连触发一次的节奏一致）。
-	OnFeatures func([]string)
-	BackoffMin   time.Duration
-	BackoffMax   time.Duration
-	WaitTimeout  time.Duration
-	BatchSize    int
+	OnFeatures  func([]string)
+	BackoffMin  time.Duration
+	BackoffMax  time.Duration
+	WaitTimeout time.Duration
+	BatchSize   int
 	// HTTPClient 便于测试注入假 relay 客户端。注入时不按周期回收（连接池
 	// 归注入方管理），地址监视与内置传输自愈也不生效（无拨号捕获）。
 	HTTPClient *http.Client
@@ -111,17 +115,18 @@ type Client struct {
 
 	wake chan struct{}
 
-	mu          sync.Mutex
-	status      Status
-	lastSeenOK  time.Time
+	mu           sync.Mutex
+	status       Status
+	lastSeenOK   time.Time
 	seenFeatures []string
-	inFlight    map[string]bool
+	inFlight     map[string]bool
 
 	// —— 连接周期态（beginCycle/endCycle 维护）——
-	cli             *http.Client            // 当前周期的客户端（周期外为 nil）
-	cycleCancel     context.CancelCauseFunc // 当前周期取消函数（errLocalAddrGone 走快速重建）
-	cycleAddrs      []net.Addr              // 本周期拨号捕获的链路本地地址
-	firstDialLogged bool                    // 周期内 via= 诊断日志只打首拨
+	cli               *http.Client            // 当前周期的客户端（周期外为 nil）
+	cycleCancel       context.CancelCauseFunc // 当前周期取消函数（errLocalAddrGone 走快速重建）
+	cycleAddrs        []net.Addr              // 本周期拨号捕获的链路本地地址
+	firstDialLogged   bool                    // 周期内 via= 诊断日志只打首拨
+	lastFeaturesFetch time.Time               // 上次成功拉取 /v1/features 的时刻（节流闸）
 }
 
 // New 校验配置并创建客户端。
@@ -185,6 +190,7 @@ func (c *Client) Status() Status {
 // 消失（fake-ip TUN 拆除 / DHCP 换址）时取消在飞周期、不退避立即重建。
 func (c *Client) Run(ctx context.Context) error {
 	backoff := c.cfg.BackoffMin
+	addrGoneStreak := 0 // 连续「本地地址消失」重启次数；首次零等待，之后指数退避
 	watchCtx, watchStop := context.WithCancel(ctx)
 	defer watchStop()
 	go c.watchLocalAddrs(watchCtx)
@@ -212,11 +218,31 @@ func (c *Client) Run(ctx context.Context) error {
 		// 连接稳定超过 30 秒才重置退避，避免「连上即断」时高频重试。
 		if c.cfg.Now().Sub(started) > 30*time.Second {
 			backoff = c.cfg.BackoffMin
+			addrGoneStreak = 0
 		}
 		if errors.Is(err, errLocalAddrGone) {
-			// 接口表已换，退避只会白等——立即重建（retry_in=0 进日志便于对账）。
-			c.log.Warn("relay connection lost, reconnecting soon", "err", err, "retry_in", time.Duration(0))
+			// 接口表已换，退避只会白等——**首次**立即重建（retry_in=0 进日志
+			// 便于对账）。但连续发生必须退避（2026-12-08 review）：地址监视若
+			// 被抖动反复触发（接口地址在表里闪进闪出），零等待重启会让周期
+			// 以亚秒级轮回——每周期打一次 /v1/features（限流 30/min）→ 429，
+			// 而 429 计入 relay 的 banGuard（100 次/300s）→ **IP 被封 24h**。
+			// v0.12.2 的重连风暴（1700 次）若发生在 features 拉取上线后，
+			// 后果就是这个。连击计数保证：真实换网一次即走，抖动则指数收敛。
+			addrGoneStreak++
+			if addrGoneStreak == 1 {
+				c.log.Warn("relay connection lost, reconnecting soon", "err", err, "retry_in", time.Duration(0))
+			} else {
+				wait := jitter(backoff)
+				c.log.Warn("relay connection lost, reconnecting soon", "err", err,
+					"retry_in", wait, "addr_gone_streak", addrGoneStreak)
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(wait):
+				}
+			}
 		} else {
+			addrGoneStreak = 0
 			wait := jitter(backoff)
 			c.log.Warn("relay connection lost, reconnecting soon", "err", err, "retry_in", wait)
 			select {
@@ -249,10 +275,13 @@ func (c *Client) runOnce(ctx context.Context) error {
 
 	// 能力位主动拉取：relay 只在 wait 有内容（200）时随行 features，安静期
 	// 全是 204——新起的 daemon 可能长期收不到 features，STUN 保活不启动、
-	// 直连无公网映射（2026-12-07 真机：重启后立即打洞必败）。每个周期主动
-	// GET /v1/features 一次（限流 30/min，周期 ~25s 合 ~2.4/min）；与 wait
-	// 随行的 features 走同一份去重。
-	if c.cfg.OnFeatures != nil {
+	// 直连无公网映射（2026-12-07 真机：重启后立即打洞必败）。周期初主动
+	// GET /v1/features；与 wait 随行的 features 走同一份去重。
+	// 节流闸（2026-12-08 review）：限流 30/min，而 429 计入 relay banGuard
+	// （100 次/300s → 封 IP 24h）。正常 25s 一拍合 2.4/min 很安全，但周期
+	// 若被抖动反复重启就会打爆。距上次成功拉取不足 minFeaturesInterval
+	// 的周期跳过——上限被钉死在 ~12/min，无论周期抖得多厉害。
+	if c.cfg.OnFeatures != nil && c.featuresFetchDue() {
 		go c.fetchFeatures(connCtx)
 	}
 
@@ -260,6 +289,17 @@ func (c *Client) runOnce(ctx context.Context) error {
 	cancel()
 	<-errCh
 	return err
+}
+
+// featuresFetchDue 节流闸：距上次**成功**拉取不足 minFeaturesInterval 则
+// 本周期跳过（失败不计入——拉不到就该下周期重试）。调用方持锁外调用。
+func (c *Client) featuresFetchDue() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.lastFeaturesFetch.IsZero() && c.cfg.Now().Sub(c.lastFeaturesFetch) < minFeaturesInterval {
+		return false
+	}
+	return true
 }
 
 // fetchFeatures 周期初主动拉取能力位并派发（带 per-cycle 去重，与 wait
@@ -291,6 +331,7 @@ func (c *Client) fetchFeatures(ctx context.Context) {
 		return
 	}
 	c.mu.Lock()
+	c.lastFeaturesFetch = c.cfg.Now() // 成功才记时刻：失败不计入节流窗
 	if slices.Equal(fr.Features, c.seenFeatures) {
 		c.mu.Unlock()
 		return

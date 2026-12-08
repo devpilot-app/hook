@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -225,9 +227,9 @@ type gatedListener struct {
 	mu             sync.Mutex
 	first          *gatedConn
 	all            []*gatedConn
-	holdAfterFirst atomic.Bool    // 拉闸后扣住后续 Accept（复刻「换路前无处可拨」）
-	resume         chan struct{}  // 关闭 = 放行一个被扣住的 Accept（周期 2 的拨号）
-	released       chan struct{}  // 测试收尾，卡在 Accept 里的协程退场
+	holdAfterFirst atomic.Bool   // 拉闸后扣住后续 Accept（复刻「换路前无处可拨」）
+	resume         chan struct{} // 关闭 = 放行一个被扣住的 Accept（周期 2 的拨号）
+	released       chan struct{} // 测试收尾，卡在 Accept 里的协程退场
 }
 
 func (l *gatedListener) Accept() (net.Conn, error) {
@@ -363,5 +365,110 @@ func TestH2HealthCheckClosesSilentConn(t *testing.T) {
 	}
 	if elapsed > 10*time.Second {
 		t.Fatalf("健康检查判死应在秒级，实际 %v：%v", elapsed, err)
+	}
+}
+
+// TestFeaturesFetchThrottledAcrossFastCycles 回归钉（2026-12-08 review）：
+// 周期被抖动反复重启时，/v1/features 的主动拉取必须被节流闸压住——
+// relay 限流 30/min 且 429 计入 banGuard（100 次/300s → 封 IP 24h）。
+// 构造：接口表持续「地址消失」→ 地址监视每拍都取消周期 → 周期亚秒级
+// 重启（退避只在连击第 2 次起生效）。断言 2s 内 relay 实收的 features
+// 请求数有硬上限。
+func TestFeaturesFetchThrottledAcrossFastCycles(t *testing.T) {
+	fake := newFakeRelay()
+	fake.featuresPayload = []string{"direct"}
+	srv := fake.serve(t)
+	defer srv.Close()
+
+	var logBuf syncBuffer
+	client, err := New(Config{
+		RelayURL: srv.URL, Credential: credential, DaemonID: "dd_test",
+		WAL: openWAL(t), Registry: event.NewRegistry(),
+		Logger:     newTestLogger(&logBuf),
+		OnFeatures: func([]string) {},
+		BackoffMin: 5 * time.Millisecond, BackoffMax: 10 * time.Millisecond,
+		NetWatchInterval: 5 * time.Millisecond,
+		InterfaceAddrs:   func() ([]net.Addr, error) { return nil, nil }, // 永远「地址消失」
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = client.Run(ctx) }()
+
+	time.Sleep(2 * time.Second)
+	cancel()
+	n := fake.featuresHits.Load()
+	// 无节流：每周期一次、周期 ~15ms → 2s 内 100+ 次。有节流（5s 间隔）：
+	// 至多 1 次（首个成功后被闸住）。
+	if n > 2 {
+		t.Fatalf("features 拉取未被节流：2s 内 %d 次（无节流会打爆 30/min 限流 → 429 → 封 IP）", n)
+	}
+}
+
+// TestAddrGoneStreakBacksOff 回归钉（2026-12-08 review）：「本地地址消失」
+// 首次零等待重建（真实换网，一次即走），**连续**发生则指数退避——
+// 防地址监视抖动把周期拖进亚秒级轮回（同上，会经 features 拉取打爆限流）。
+func TestAddrGoneStreakBacksOff(t *testing.T) {
+	fake := newFakeRelay()
+	srv := fake.serve(t)
+	defer srv.Close()
+
+	var logBuf syncBuffer
+	client, err := New(Config{
+		RelayURL: srv.URL, Credential: credential, DaemonID: "dd_test",
+		WAL: openWAL(t), Registry: event.NewRegistry(),
+		Logger:     newTestLogger(&logBuf),
+		BackoffMin: 40 * time.Millisecond, BackoffMax: 400 * time.Millisecond,
+		NetWatchInterval: 5 * time.Millisecond,
+		InterfaceAddrs:   func() ([]net.Addr, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = client.Run(ctx) }()
+	time.Sleep(1500 * time.Second / 1000)
+	cancel()
+
+	// 首次 retry_in=0；之后 streak≥2 的重连 retry_in 必须落在退避区间内
+	// （BackoffMin..BackoffMax × jitter[0.8,1.2)）
+	zero, backed, streaks := 0, 0, 0
+	for _, line := range strings.Split(logBuf.String(), "\n") {
+		if !strings.Contains(line, "local address no longer assigned") {
+			continue
+		}
+		if strings.Contains(line, "retry_in=0s") {
+			zero++
+			continue
+		}
+		m := regexp.MustCompile(`retry_in=([0-9.]+)(ms|s)`).FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		v, _ := strconv.ParseFloat(m[1], 64)
+		if m[2] == "s" {
+			v *= 1000
+		}
+		if v < 32 || v > 480 { // 40ms×0.8 .. 400ms×1.2
+			t.Fatalf("连击退避的 retry_in 越界: %s", line)
+		}
+		backed++
+		if strings.Contains(line, "addr_gone_streak") {
+			streaks++
+		}
+	}
+	if zero == 0 {
+		t.Fatal("首次地址消失应零等待重建（真实换网不该被退避拖慢）")
+	}
+	if backed < 3 || streaks < 3 {
+		t.Fatalf("连续地址消失应指数退避且带 streak 标注：zero=%d backed=%d streaks=%d\n%s",
+			zero, backed, streaks, logBuf.String())
+	}
+	// 周期数应有硬上限：1.5s 内若零等待则数百次；退避后远少于 100
+	if zero+backed > 100 {
+		t.Fatalf("连击未退避，周期仍在高频重启：%d 次", zero+backed)
 	}
 }

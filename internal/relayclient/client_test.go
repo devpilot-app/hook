@@ -2,9 +2,9 @@ package relayclient
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -42,14 +42,15 @@ func approvalEnvelope() wire.Envelope {
 // fakeRelay 是 HTTP 传输的假 relay：记录上行、按剧本回下行。
 // 剧本耗尽后 wait 一律 204（生产形态：relay 挂起到超时）。
 type fakeRelay struct {
-	mu            sync.Mutex
-	batches       [][]wire.Envelope
-	acks          []wire.DecisionAck
-	signals       []wire.P2PSignal
-	eventsStatus  int            // 默认 200；500 模拟持续传输失败
-	failFirst     atomic.Bool    // 只失败第一个 events 批次(重发用例)
-	eventAttempts atomic.Int32   // 含失败的上报尝试数(重发断言用)
-	waitStatus      int            // 默认按剧本；非 0 强制（404 用例）
+	mu              sync.Mutex
+	batches         [][]wire.Envelope
+	acks            []wire.DecisionAck
+	signals         []wire.P2PSignal
+	eventsStatus    int          // 默认 200；500 模拟持续传输失败
+	featuresHits    atomic.Int32 // /v1/features 实收请求数（节流回归钉断言用）
+	failFirst       atomic.Bool  // 只失败第一个 events 批次(重发用例)
+	eventAttempts   atomic.Int32 // 含失败的上报尝试数(重发断言用)
+	waitStatus      int          // 默认按剧本；非 0 强制（404 用例）
 	waitCount       atomic.Int32
 	waitScript      []wire.WaitResponse
 	featuresPayload []string // /v1/features 端点的应答（nil = 空能力位）
@@ -126,6 +127,7 @@ func (f *fakeRelay) serve(t *testing.T) *httptest.Server {
 			f.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		case "/v1/features":
+			f.featuresHits.Add(1)
 			f.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(wire.FeaturesResponse{Features: f.featuresPayload, ServerTS: 1})
 		case "/v1/daemon/acks":
@@ -443,11 +445,11 @@ func TestWait404SetsUnsupportedError(t *testing.T) {
 
 func TestEndpointURL(t *testing.T) {
 	cases := map[string]string{
-		"https://relay.example.com":        "https://relay.example.com/v1/daemon/wait",
-		"http://127.0.0.1:8080":            "http://127.0.0.1:8080/v1/daemon/wait",
-		"https://relay.example.com/base/":  "https://relay.example.com/base/v1/daemon/wait",
-		"wss://relay.example.com":          "https://relay.example.com/v1/daemon/wait",
-		"ws://127.0.0.1:8080":              "http://127.0.0.1:8080/v1/daemon/wait",
+		"https://relay.example.com":                "https://relay.example.com/v1/daemon/wait",
+		"http://127.0.0.1:8080":                    "http://127.0.0.1:8080/v1/daemon/wait",
+		"https://relay.example.com/base/":          "https://relay.example.com/base/v1/daemon/wait",
+		"wss://relay.example.com":                  "https://relay.example.com/v1/daemon/wait",
+		"ws://127.0.0.1:8080":                      "http://127.0.0.1:8080/v1/daemon/wait",
 		"https://relay.example.com/v1/daemon/wait": "https://relay.example.com/v1/daemon/wait",
 	}
 	for in, want := range cases {

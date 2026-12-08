@@ -109,7 +109,7 @@ iPhone 第 1 拍 947ms 直连、16MB echo 614ms（26 MB/s）、`local_port == �
 
 **踩坑记录（重测必读）**：
 1. **代理 TUN 是头号污染源**——两端都必须彻底关（手机含 设置→VPN 开关），判定标准：Prepare 后候选里不得再出现 `198.18.0.1`。
-   **⚠️ 阶段②（hook v0.13.0 起）Mac 侧语义更新**：fake-ip TUN 在场时引擎自动重建并把 QUIC/STUN 的 UDP 绑到物理接口（`IP_BOUND_IF`），打洞与 STUN 直出物理网卡、候选不再有假地址——**Mac 开代理不再要求关掉**（kill switch / 全局捕获类仍会如实报不可达）。手机侧仍需关（阶段③）。实现：`pkg/direct` 的 `BindIfaceIndex` + `ProbeBindIface`（绑接口 + UDP connect 探默认路由，尖刺验证）；引擎 bypass 监视见 `internal/direct/engine.go`（fake-ip 接口地址翻转触发重建，身份/端口复用）；STUN 域名经 `scutil` scoped resolver 绑接口解析（`internal/direct/scopeddns_darwin.go`，fake-ip DNS 会答假地址）。
+   **⚠️ 2026-12-08 结论更正（v0.13.7 revert）**：曾尝试 v0.13.0-v0.13.6 在 TUN 在场时把 UDP 绑到物理接口绕开代理——**真机证伪**：NE TUN 剥离接口作用域默认路由后，绑定 socket 的公网包回落主表进 TUN（macOS：STUN 映射=出口 IP；iOS：`no route to host`），且同端口重建+绑定曾引入「QUIC 地址消失」次生 bug。绑定代码已整体撤销，仍按原纪律：**两端代理开着 = 打洞不可用，如实报不可达/提示关代理**。相关调研（relay 中继兜底，已评估未采纳）见 `DevPilot/Docs/design/relay中继方案调研-2026-12-08.md`。
 2. **go-libp2p UDP 黑洞探测器**：连续 100 拨零响应会锁死后续 UDP 拨号（重试窗打洞天然触发）——尖刺已用巨大 N 关闭；产品化同样要关或按网络切换重建 host。
 3. **glare**：双方同时互拨必须带 `WithSimultaneousConnect`（swarm 对入站优先仲裁）；裸互拨两侧互关全灭。
 4. **iOS 后台挂起引擎**：App 切后台几分钟后 socket 被杀/冻结，且可能**伴随网络迁移**（蜂窝↔Wi-Fi 跳变、CGNAT 重绑、v6 地址轮换）。尖刺桥的处理：Punch 前 STUN 验活（探不通/映射变了=重建引擎），重建后等 3s 网络收敛再拍；传输层死亡（`transport closed`/`socket is not connected`，Darwin 接口掉线的典型报错）触发自愈重试。产品语义（前台按需起引擎 + relay 信令每次刷新双向候选）天然覆盖此类。

@@ -7,11 +7,11 @@ import (
 	manet "github.com/multiformats/go-multiaddr/net"
 )
 
-// isFakeIPTunnelIP 判定 IP 是否落在 fake-ip 段（198.18.0.0/15）——代理 TUN
+// isProxyFakeIP 判定 IP 是否落在 fake-ip 段（198.18.0.0/15）——代理 TUN
 // 的假地址网段。两端共用同一判定：本端通告（ReachableAddrs）与对端候选
 // （Signal.Target）都必须过滤，否则打洞窗被假地址污染——真机台账的验收
 // 标准就是「候选里不得再出现 198.18.0.1」。
-func IsFakeIPTunnelIP(ip net.IP) bool {
+func IsProxyFakeIP(ip net.IP) bool {
 	v4 := ip.To4()
 	if v4 == nil {
 		return false
@@ -30,7 +30,7 @@ func FilterFakeIPAddrs(addrs []string) (kept []string, dropped int) {
 			continue
 		}
 		ip, err := manet.ToIP(m)
-		if err != nil || !IsFakeIPTunnelIP(ip) {
+		if err != nil || !IsProxyFakeIP(ip) {
 			kept = append(kept, a)
 			continue
 		}

@@ -41,13 +41,6 @@ type Options struct {
 	// 端口。注意 quicreuse 的共享表按 laddr 字符串查条目，0 端口占位查不到，
 	// New 内部先把 0 解析成真实端口再显式监听。
 	UDPPort int
-	// BindIfaceIndex 把全部 UDP socket（QUIC 监听/拨号 + STUN 共用 socket）
-	// 绑定到该接口（darwin IP_BOUND_IF/IPV6_BOUND_IF）——打洞 UDP 绕开代理
-	// TUN 直出物理网卡（fake-ip TUN 在场时由引擎置位；见 internal/direct 的
-	// bypass 监视）。0 = 现行为（全接口，按系统路由）。重建 host 时传入同一
-	// PrivKey 与 UDPPort 才能保持 peer ID 与端口稳定。
-	// 非 darwin 平台设非 0 值：New 返回错误（如实浮出，不静默降级）。
-	BindIfaceIndex int
 	// Gater 连接闸门：hook 侧注入「信令窗口放行名单」，对入站连接在握手层
 	// 前置拒绝。nil = 全放行（测试用；生产必须注入）。
 	Gater connmgr.ConnectionGater
@@ -160,19 +153,6 @@ func New(opts Options) (*Host, error) {
 		libp2p.UDPBlackHoleSuccessCounter(&swarm.BlackHoleSuccessCounter{N: 1 << 40, MinSuccesses: 5, Name: "UDP"}),
 		libp2p.IPv6BlackHoleSuccessCounter(&swarm.BlackHoleSuccessCounter{N: 1 << 40, MinSuccesses: 5, Name: "IPv6"}),
 	}
-	if opts.BindIfaceIndex != 0 {
-		if !bindSupported() {
-			return nil, fmt.Errorf("direct: bind_iface_index not supported on this platform")
-		}
-		// 绑接口：经 quicreuse 注入 UDP socket 工厂（监听与拨号共用该函数，
-		// STUN 走 SharedUDPConn 同源）——一处注入全绿。TCP 传输不绑（打洞
-		// 语义只在 QUIC 上定义；TCP 仅作兜底不进候选）。
-		bound := makeBoundListenUDP(opts.BindIfaceIndex)
-		base := ctor
-		ctor = func(sr quic.StatelessResetKey, tk quic.TokenGeneratorKey, quicOpts ...quicreuse.Option) (*quicreuse.ConnManager, error) {
-			return base(sr, tk, append([]quicreuse.Option{quicreuse.OverrideListenUDP(bound)}, quicOpts...)...)
-		}
-	}
 	if opts.Gater != nil {
 		libp2pOpts = append(libp2pOpts, libp2p.ConnectionGater(opts.Gater))
 	}
@@ -218,7 +198,7 @@ func ReachableAddrs(h *Host) []string {
 		if err != nil {
 			continue
 		}
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || IsFakeIPTunnelIP(ip) {
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || IsProxyFakeIP(ip) {
 			continue
 		}
 		hasQuic := false

@@ -5,8 +5,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"runtime"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,9 +50,6 @@ func TestEngineOfferToPipe(t *testing.T) {
 		Now:             func() time.Time { return now },
 		SSHFingerprints: func() []string { return []string{"SHA256:fakefp"} },
 		SendSignal:      func(s wire.P2PSignal) error { answers <- s; return nil },
-		// bypass 监视关掉：本机 TUN 开着时默认监视会把测试引擎重建绑到物理
-		// 网卡，同机回环路径的拨号进不了绑定 socket（2026-12-07 真机 TUN 实证）
-		FakeIPWatchInterval: -1,
 	})
 	ctx := context.Background()
 	if err := engine.Start(ctx); err != nil {
@@ -148,7 +143,6 @@ func TestEngineWindowExpiry(t *testing.T) {
 		Logger: testLogger(t), Now: func() time.Time { return clock },
 		SendSignal:      func(wire.P2PSignal) error { return nil },
 		SSHFingerprints: func() []string { return nil },
-		FakeIPWatchInterval: -1, // 同上：不受本机 TUN 状态影响
 	})
 	if err := engine.Start(context.Background()); err != nil {
 		t.Fatalf("engine start: %v", err)
@@ -215,19 +209,15 @@ func waitForLocal(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Fatal("等待条件超时")
 }
 
-// TestEngineRebuildKeepsIdentity 重建复用身份：peer ID 换 = 手机侧已知主机
-// 绑定全部失效（正确性事故）。UDP 端口**允许变化**（同端口重建 + 绑接口
-// 会让 QUIC 地址消失——TCP-only 无打洞候选，2026-12-07 尖刺实证），候选随
-// answer 动态下发，端口漂移无害。重建后新 host 的窗口/授权链路必须照常。
-func TestEngineRebuildKeepsIdentity(t *testing.T) {
+// TestEngineStartBuildsHost 启动即建 host 且身份稳定：peer ID 换 = 手机侧
+// 已知主机绑定全部失效（正确性事故）。窗口/授权链路照常工作。
+func TestEngineStartBuildsHost(t *testing.T) {
 	echoAddr := newEchoTCPServer(t)
 	engine := NewEngine(Options{
 		DaemonID: "dd_rebuild", SSHPort: portOf(echoAddr),
-		Logger: testLogger(t),
+		Logger:          testLogger(t),
 		SSHFingerprints: func() []string { return []string{"SHA256:fp"} },
 		SendSignal:      func(wire.P2PSignal) error { return nil },
-		// 禁用 bypass 监视：本测试手动触发 rebuild
-		FakeIPWatchInterval: -1,
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -241,16 +231,7 @@ func TestEngineRebuildKeepsIdentity(t *testing.T) {
 		t.Fatalf("首启状态缺 peer_id: %v", engine.Status())
 	}
 
-	engine.rebuild(ctx, 0, "")
-	after := engine.Status()
-	if after["peer_id"] != pid {
-		t.Fatalf("重建后 peer ID 不得变化: before=%v after=%v", pid, after["peer_id"])
-	}
-	if p, _ := after["udp_port"].(int); p == 0 {
-		t.Fatalf("重建后应有新 UDP 端口: %v", after)
-	}
-
-	// 新 host 的授权链路照常：新 offer 开窗 → authorize 放行
+	// 授权链路照常：新 offer 开窗 → authorize 放行
 	phone, err := pkgdirect.New(pkgdirect.Options{})
 	if err != nil {
 		t.Fatalf("phone host: %v", err)
@@ -266,74 +247,7 @@ func TestEngineRebuildKeepsIdentity(t *testing.T) {
 		DaemonID: "dd", DeviceID: "dv", Body: text, TS: 1,
 	})
 	if !engine.authorize(phone.PeerID()) {
-		t.Fatal("重建后窗口应正常放行新 offer")
-	}
-}
-
-// TestEngineBypassToggleRebuilds fake-ip TUN 出现/消失 → 引擎重建绑/解绑，
-// 身份与端口贯穿不变（阶段②核心行为）。
-func TestEngineBypassToggleRebuilds(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("bypass 绑定仅 darwin 实现")
-	}
-	lo, err := net.InterfaceByName("lo0")
-	if err != nil {
-		t.Fatalf("lo0: %v", err)
-	}
-	echoAddr := newEchoTCPServer(t)
-	var tunOn atomic.Bool
-	var probeCalls atomic.Int32
-	engine := NewEngine(Options{
-		DaemonID: "dd_bypass", SSHPort: portOf(echoAddr),
-		Logger: testLogger(t),
-		SSHFingerprints: func() []string { return nil },
-		SendSignal:      func(wire.P2PSignal) error { return nil },
-		FakeIPDetect:    func() bool { return tunOn.Load() },
-		BindIfaceProbe: func() (int, string, error) {
-			probeCalls.Add(1)
-			return lo.Index, "lo0", nil // 绑回环：socket 级验证重建链路，不依赖外网
-		},
-		FakeIPWatchInterval: 20 * time.Millisecond,
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := engine.Start(ctx); err != nil {
-		t.Fatalf("start: %v", err)
-	}
-	defer engine.Stop()
-
-	pid, _ := engine.Status()["peer_id"].(string)
-
-	// TUN 出现 → 重建绑接口
-	tunOn.Store(true)
-	waitForLocal(t, 3*time.Second, func() bool {
-		s := engine.Status()
-		return s["bypass_iface"] == "lo0"
-	})
-	if probeCalls.Load() < 1 {
-		t.Fatal("绑接口探测未被调用")
-	}
-	s := engine.Status()
-	if s["peer_id"] != pid {
-		t.Fatalf("bypass 重建不得换身份: %v", s)
-	}
-	// 回归钉（2026-12-07 同端口重建事故）：重建后的 host 必须有可通告候选
-	// ——同端口 + 绑接口会让 QUIC 地址消失（TCP-only，Reachable=0）。
-	engine.mu.Lock()
-	h := engine.host
-	engine.mu.Unlock()
-	if h == nil || len(pkgdirect.ReachableAddrs(h)) == 0 {
-		t.Fatal("bypass 重建后候选为空——QUIC 地址消失回归")
-	}
-
-	// TUN 消失 → 回全接口
-	tunOn.Store(false)
-	waitForLocal(t, 3*time.Second, func() bool {
-		_, ok := engine.Status()["bypass_iface"]
-		return !ok
-	})
-	if engine.Status()["peer_id"] != pid {
-		t.Fatal("回退重建仍不得换身份")
+		t.Fatal("窗口应正常放行新 offer")
 	}
 }
 

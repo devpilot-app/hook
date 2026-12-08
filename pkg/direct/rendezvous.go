@@ -68,7 +68,7 @@ func (s *Signal) Target() (peer.AddrInfo, error) {
 		if err != nil {
 			continue
 		}
-		if ip, err := manet.ToIP(m); err == nil && IsFakeIPTunnelIP(ip) {
+		if ip, err := manet.ToIP(m); err == nil && IsProxyFakeIP(ip) {
 			continue
 		}
 		addrs = append(addrs, m)

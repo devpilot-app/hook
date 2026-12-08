@@ -53,20 +53,6 @@ type Options struct {
 	SSHFingerprints func() []string
 	// SendSignal 注入信令出口（cli 层绑定 relayclient.SendSignal，经 WSS 发出）。
 	SendSignal func(wire.P2PSignal) error
-	// —— 绕代理 TUN（阶段②）——
-	// BindIfaceProbe 探测有默认路由的物理接口（fake-ip TUN 在场时调用）。
-	// nil = 默认 pkgdirect.ProbeBindIface（darwin）。
-	BindIfaceProbe func() (int, string, error)
-	// FakeIPDetect 判定 fake-ip TUN 是否在场；nil = 默认接口表轮询（任一
-	// 接口地址落在 198.18/15）。
-	FakeIPDetect func() bool
-	// FakeIPWatchInterval bypass 监视节拍；0 = 3s；负 = 禁用（测试）。
-	FakeIPWatchInterval time.Duration
-	// ResolveSTUNSpec bypass 模式下把 STUN "host:port" 在绑接口 scoped DNS
-	// 上解析成 "ip:port"（生产是域名，fake-ip DNS 会答假地址）；返回空 =
-	// 解析失败（沿用原 spec，keepalive 探测自行失败降级）。nil = 默认实现
-	//（darwin scoped resolver；其他平台视为失败）。
-	ResolveSTUNSpec func(spec string, ifaceIdx int) string
 }
 
 // Engine 是 daemon 侧直连引擎。
@@ -82,17 +68,9 @@ type Engine struct {
 	started bool
 
 	// —— 身份（引擎生命周期恒定）——重建 host 复用：peer ID 换 = 手机侧
-	// 已知主机绑定全部失效（正确性事故）。端口每次构建新探：**同端口重建
-	// + 绑接口会让 QUIC 传输的地址整个消失（Addrs 只剩 TCP，无打洞候选）**
-	// ——同端口 close→rebuild 尖刺实证，换端口全绿（2026-12-07）。端口变化
-	// 无害：候选随 answer 动态下发，NAT 映射本就随 socket 重建重探。
+	// 已知主机绑定全部失效（正确性事故）。
 	privKey crypto.PrivKey
-
-	// —— bypass 态（fake-ip TUN 监视维护；mu 保护）——
-	bypassActive   bool
-	bypassIfaceIdx int
-	bypassIface    string
-	watchCancel    context.CancelFunc // bypass 监视协程的取消（Stop 收口）
+	watchCancel context.CancelFunc // 地址监视协程的取消（Stop 收口）
 }
 
 // NewEngine 创建引擎（不启动；Start 才真正起 host）。
@@ -106,9 +84,8 @@ func NewEngine(opts Options) *Engine {
 	return &Engine{opts: opts, log: opts.Logger, window: make(map[string]time.Time)}
 }
 
-// Start 构建 libp2p host、挂直连流服务并按需启动 STUN 保活；同时启动
-// fake-ip TUN 监视（在场 → 引擎重建并绑物理接口，打洞 UDP 绕开代理；消失
-// → 回全接口重建）。身份与端口只定一次，重建复用。
+// Start 构建 libp2p host、挂直连流服务并按需启动 STUN 保活。身份只定
+// 一次（重建复用；peer ID 换 = 手机侧已知主机绑定全部失效）。
 func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Lock()
 	if e.started {
@@ -125,29 +102,20 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 	e.mu.Unlock()
 
-	if err := e.buildAndServe(ctx, 0, ""); err != nil {
+	if err := e.buildAndServe(ctx); err != nil {
 		return fmt.Errorf("direct: build host: %w", err)
 	}
 
-	// ctx 收尾收敛到引擎级 Stop（幂等；重建不再逐 host 挂 Done 闭包——
-	// 旧写法在重建后会关闭新 host，正是「重建路径需要新写」的原因之一）
+	// ctx 收尾收敛到引擎级 Stop（幂等；serve 的 defer Stop 也会调）。
 	go func() {
 		<-ctx.Done()
 		e.Stop()
 	}()
-	// fake-ip TUN 监视（独立派生 ctx：Stop 收口时一并取消）
-	watchCtx, cancel := context.WithCancel(ctx)
-	e.mu.Lock()
-	e.watchCancel = cancel
-	e.mu.Unlock()
-	e.startBypassWatch(watchCtx)
 	return nil
 }
 
-// buildAndServe 构建一个 host 并挂流服务。ifaceIdx != 0 = 绑物理接口（绕
-// fake-ip TUN）；首启与重建共用本路径。started 在此置位。每次构建探新
-// UDP 端口（同端口重建 + 绑接口 = QUIC 地址消失，见字段注释）。
-func (e *Engine) buildAndServe(ctx context.Context, ifaceIdx int, ifaceName string) error {
+// buildAndServe 构建一个 host 并挂流服务。started 在此置位。
+func (e *Engine) buildAndServe(ctx context.Context) error {
 	c, err := net.ListenPacket("udp", "0.0.0.0:0")
 	if err != nil {
 		return fmt.Errorf("direct: probe udp port: %w", err)
@@ -156,10 +124,9 @@ func (e *Engine) buildAndServe(ctx context.Context, ifaceIdx int, ifaceName stri
 	_ = c.Close()
 
 	h, err := pkgdirect.New(pkgdirect.Options{
-		UDPPort:        udpPort,
-		PrivKey:        e.privKey,
-		Gater:          (*windowGater)(e),
-		BindIfaceIndex: ifaceIdx,
+		UDPPort: udpPort,
+		PrivKey: e.privKey,
+		Gater:   (*windowGater)(e),
 	})
 	if err != nil {
 		return err
@@ -175,9 +142,6 @@ func (e *Engine) buildAndServe(ctx context.Context, ifaceIdx int, ifaceName stri
 	e.mu.Lock()
 	e.host = h
 	e.started = true
-	e.bypassActive = ifaceIdx != 0
-	e.bypassIfaceIdx = ifaceIdx
-	e.bypassIface = ifaceName
 	e.mu.Unlock()
 
 	if len(e.stunSrvs) > 0 {
@@ -186,130 +150,12 @@ func (e *Engine) buildAndServe(ctx context.Context, ifaceIdx int, ifaceName stri
 	return nil
 }
 
-// rebuild 拆掉当前 host 换新（bypass 翻转触发）。窗口表随重建清空——30s
-// TTL，手机侧重试窗覆盖重建间隙。绑定构建失败时退回全接口（可用性优先）。
-func (e *Engine) rebuild(ctx context.Context, ifaceIdx int, ifaceName string) {
-	e.mu.Lock()
-	if !e.started {
-		e.mu.Unlock()
-		return
-	}
-	oldHost, oldKA := e.host, e.ka
-	e.host, e.ka = nil, nil
-	e.mu.Unlock()
-	if oldKA != nil {
-		oldKA.Stop()
-	}
-	if oldHost != nil {
-		_ = oldHost.Close()
-	}
-
-	if err := e.buildAndServe(ctx, ifaceIdx, ifaceName); err != nil {
-		if ifaceIdx == 0 {
-			e.log.Error("direct: engine rebuild failed", "err", err)
-			return
-		}
-		e.log.Warn("direct: bypass build failed, falling back to all-interface binding", "err", err)
-		if err2 := e.buildAndServe(ctx, 0, ""); err2 != nil {
-			e.log.Error("direct: engine rebuild failed", "err", err2)
-		}
-		return
-	}
-	e.mu.Lock()
-	h := e.host
-	e.mu.Unlock()
-	if h != nil {
-		e.log.Info("direct engine rebuilt", "iface", ifaceName, "iface_index", ifaceIdx,
-			"peer_id", h.PeerID().String(), "udp_port", h.QUICPort())
-	}
-}
-
-// startBypassWatch 监视 fake-ip TUN 的出现/消失并触发重建。去抖：连续两拍
-// 同值才认——TUN 快速重拉不折腾引擎。
-func (e *Engine) startBypassWatch(ctx context.Context) {
-	interval := e.opts.FakeIPWatchInterval
-	if interval == 0 {
-		interval = 3 * time.Second
-	}
-	if interval < 0 {
-		return
-	}
-	go func() {
-		detect := e.detectFakeIP
-		if e.opts.FakeIPDetect != nil {
-			detect = e.opts.FakeIPDetect
-		}
-		last := detect()
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				cur := detect()
-				if cur != last {
-					last = cur // 变动中：等下一拍确认
-					continue
-				}
-				e.mu.Lock()
-				applied := e.bypassActive
-				e.mu.Unlock()
-				if cur == applied {
-					continue
-				}
-				if cur {
-					probe := e.opts.BindIfaceProbe
-					if probe == nil {
-						probe = pkgdirect.ProbeBindIface
-					}
-					idx, name, err := probe()
-					if err != nil {
-						e.log.Warn("direct: fake-ip tunnel detected but no bindable interface, keeping current binding", "err", err)
-						continue
-					}
-					e.log.Info("direct: fake-ip tunnel detected, binding direct UDP to physical interface", "iface", name)
-					e.rebuild(ctx, idx, name)
-				} else {
-					e.log.Info("direct: fake-ip tunnel gone, reverting to all-interface binding")
-					e.rebuild(ctx, 0, "")
-				}
-			}
-		}
-	}()
-}
-
 // headStrs 取前 n 个字符串（诊断日志截断用）。
 func headStrs(list []string, n int) []string {
 	if len(list) > n {
 		return list[:n]
 	}
 	return list
-}
-
-// bypassIfaceName 当前 bypass 绑定的接口名（未绑定返回空串）。
-func (e *Engine) bypassIfaceName() string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.bypassIface
-}
-
-// detectFakeIP 默认的 fake-ip TUN 在场判定：任一接口地址落在 198.18/15。
-// 与 iOS 端 LANProbePolicy.hasFakeIPTunnel 同判据。
-func (e *Engine) detectFakeIP() bool {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		e.mu.Lock()
-		keep := e.bypassActive
-		e.mu.Unlock()
-		return keep // 读不到接口表：保持现状，等下一拍
-	}
-	for _, a := range addrs {
-		if ipn, ok := a.(*net.IPNet); ok && pkgdirect.IsFakeIPTunnelIP(ipn.IP) {
-			return true
-		}
-	}
-	return false
 }
 
 // SetSendSignal 注入信令出口（serve 在 relayclient 构造后接线；
@@ -348,8 +194,6 @@ func normalizeSTUNSpecs(features []string) []string {
 }
 
 // startKeepalive 启动（或替换）STUN 保活循环。旧循环经 Stop 收敛，避免泄漏。
-// servers 走 effectiveSTUN()：bypass 模式下先经绑接口 scoped DNS 解析成
-// IP 字面量（域名会被 fake-ip DNS 答成假地址）。
 func (e *Engine) startKeepalive(ctx context.Context) {
 	e.mu.Lock()
 	old := e.ka
@@ -358,7 +202,7 @@ func (e *Engine) startKeepalive(ctx context.Context) {
 	if h == nil {
 		return
 	}
-	servers := e.effectiveSTUN()
+	servers := append([]string(nil), e.stunSrvs...)
 	if len(servers) == 0 {
 		return
 	}
@@ -369,34 +213,6 @@ func (e *Engine) startKeepalive(ctx context.Context) {
 	e.mu.Lock()
 	e.ka = ka
 	e.mu.Unlock()
-}
-
-// effectiveSTUN 当前生效的 STUN 服务器列表：非 bypass = 原样；bypass = 逐条
-// 经 scoped DNS 解析成 IP 字面量，解析失败的条目沿用原值（keepalive 探测
-// 会自行失败，映射缺失降级为仅 LAN/接口候选——如实降级，不阻塞直连）。
-func (e *Engine) effectiveSTUN() []string {
-	e.mu.Lock()
-	raw := append([]string(nil), e.stunSrvs...)
-	active, idx := e.bypassActive, e.bypassIfaceIdx
-	e.mu.Unlock()
-	if !active || len(raw) == 0 {
-		return raw
-	}
-	resolve := e.opts.ResolveSTUNSpec
-	if resolve == nil {
-		resolve = resolveSTUNSpec
-	}
-	out := make([]string, 0, len(raw))
-	for _, spec := range raw {
-		if r := resolve(spec, idx); r != "" {
-			out = append(out, r)
-			e.log.Info("direct: stun server resolved via scoped dns", "spec", spec, "resolved", r)
-			continue
-		}
-		e.log.Warn("direct: stun host resolve failed under bypass, keeping original spec", "spec", spec)
-		out = append(out, spec)
-	}
-	return out
 }
 
 // HandleOffer 处理手机发来的 offer 信令（relayclient readLoop 回调）：
@@ -459,7 +275,7 @@ func (e *Engine) HandleOffer(sig wire.P2PSignal) {
 	addrs, stunNotes := pkgdirect.Collect(h, mappings)
 	hostAddrs := h.Addrs()
 	e.log.Info("direct: answer assembled", "addrs", len(addrs), "mappings", len(mappings),
-		"stun", stunNotes, "iface", e.bypassIfaceName(),
+		"stun", stunNotes,
 		"host_addrs", len(hostAddrs), "host_addrs_head", headStrs(hostAddrs, 3))
 	answer := pkgdirect.Signal{
 		Version:         pkgdirect.SignalVersion,
@@ -501,10 +317,6 @@ func (e *Engine) Status() map[string]any {
 	}
 	if e.ka != nil && e.ka.Latest() != nil {
 		out["public_mapping"] = e.ka.Latest().String()
-	}
-	if e.bypassActive {
-		out["bypass_iface"] = e.bypassIface
-		out["bypass_iface_index"] = e.bypassIfaceIdx
 	}
 	out["windows"] = len(e.pruneLocked())
 	return out

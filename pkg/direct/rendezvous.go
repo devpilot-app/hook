@@ -27,7 +27,12 @@ type Signal struct {
 	// 手机用它把 HostRecord 绑定到 daemon（KnownHostsStore 指纹匹配）。
 	// 仅 answer 携带；offer 恒空。
 	SSHFingerprints []string `json:"ssh_fps,omitempty"`
-	TS              int64    `json:"ts"`
+	// ProxyDetected 自报「本端接口表有 fake-ip 段地址（198.18/15）」——代理
+	// TUN 在场。仅 answer 携带（offer 恒 false，omitempty 不落键）；手机端
+	// 打洞窗耗尽时据此把失败文案指向 Mac 的代理（2026-12-09）。加性演进：
+	// 旧端忽略未知键（proto.go 版本纪律）。
+	ProxyDetected bool  `json:"proxy_detected,omitempty"`
+	TS            int64 `json:"ts"`
 }
 
 // Marshal 序列化为信令载荷文本。

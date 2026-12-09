@@ -1,6 +1,7 @@
 package direct
 
 import (
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
@@ -40,6 +41,36 @@ func TestFilterFakeIPAddrs(t *testing.T) {
 	})
 	if dropped != 0 || len(out) != 2 {
 		t.Fatalf("段外地址不得误伤: dropped=%d out=%v", dropped, out)
+	}
+}
+
+// TestHasProxyFakeIP 表驱动：answer 的 proxy_detected 检测源只认 fake-ip
+// 段（198.18/15）的 IPNet/IPAddr（net.InterfaceAddrs 的典型形态），私网 /
+// 回环 / v6 / 认不出的条目不触发；空表恒 false。
+func TestHasProxyFakeIP(t *testing.T) {
+	ipNet := func(ip string) net.Addr {
+		return &net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(24, 32)}
+	}
+	cases := []struct {
+		name  string
+		addrs []net.Addr
+		want  bool
+	}{
+		{"fake-ip 下界", []net.Addr{ipNet("198.18.0.1")}, true},
+		{"fake-ip 上界", []net.Addr{ipNet("198.19.255.255")}, true},
+		{"私网与 fake-ip 混合", []net.Addr{ipNet("192.168.1.134"), ipNet("198.18.0.7")}, true},
+		{"段边界外不误报", []net.Addr{ipNet("198.17.0.1"), ipNet("198.20.0.1")}, false},
+		{"仅私网", []net.Addr{ipNet("192.168.1.134")}, false},
+		{"回环", []net.Addr{ipNet("127.0.0.1")}, false},
+		{"IPv6", []net.Addr{&net.IPNet{IP: net.ParseIP("2408:823c::1"), Mask: net.CIDRMask(64, 128)}}, false},
+		{"IPAddr 形态", []net.Addr{&net.IPAddr{IP: net.ParseIP("198.18.0.9")}}, true},
+		{"认不出的条目跳过", []net.Addr{&net.IPAddr{IP: nil}, ipNet("10.0.0.5")}, false},
+		{"空表", nil, false},
+	}
+	for _, c := range cases {
+		if got := HasProxyFakeIP(c.addrs); got != c.want {
+			t.Fatalf("%s: HasProxyFakeIP = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 

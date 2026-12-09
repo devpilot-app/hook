@@ -19,6 +19,28 @@ func IsProxyFakeIP(ip net.IP) bool {
 	return v4[0] == 198 && v4[1] >= 18 && v4[1] <= 19
 }
 
+// HasProxyFakeIP 判定地址表里有没有 fake-ip 段（198.18/15）地址——代理
+// TUN 在场的直接证据（NE TUN 客户端都会在本机挂一块 198.18.x 的 utun）。
+// hook 的 answer 据此带 proxy_detected，手机端把「Mac 的代理拦截了直连」
+// 从泛化打洞失败里分出来（2026-12-09）。认不出 IP 的条目跳过；空表恒 false。
+func HasProxyFakeIP(addrs []net.Addr) bool {
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		default:
+			continue
+		}
+		if IsProxyFakeIP(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // FilterFakeIPAddrs 过滤 multiaddr 候选里的 fake-ip 条目。返回保留的条目
 // 与丢弃数（调用方用于诊断日志）。解析不出 IP 的条目原样保留——过滤只针对
 // 确认的 fake-ip 地址，不做超范围清洗。

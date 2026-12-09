@@ -34,6 +34,7 @@ func TestSignalRoundTrip(t *testing.T) {
 		PeerID:          "12D3KooWDemoPeerIDPlaceholder00000000000000000000000000",
 		Addrs:           []string{"/ip4/1.2.3.4/udp/64158/quic-v1"},
 		SSHFingerprints: []string{"SHA256:abc"},
+		ProxyDetected:   true,
 		TS:              1700000000,
 	}
 	text, err := orig.Marshal()
@@ -49,6 +50,19 @@ func TestSignalRoundTrip(t *testing.T) {
 	}
 	if len(got.SSHFingerprints) != 1 || got.SSHFingerprints[0] != "SHA256:abc" {
 		t.Fatalf("fingerprints mismatch: %+v", got.SSHFingerprints)
+	}
+	if !got.ProxyDetected {
+		t.Fatal("proxy_detected 往返丢失")
+	}
+	// omitempty 纪律：false 不落键（offer 载荷保持既有形态，旧端零感知）
+	plain, err := (&Signal{Version: SignalVersion, Phase: PhaseOffer,
+		PeerID: "12D3KooWDemoPeerIDPlaceholder00000000000000000000000000",
+		Addrs:  []string{"/ip4/1.2.3.4/udp/64158/quic-v1"}}).Marshal()
+	if err != nil {
+		t.Fatalf("marshal plain: %v", err)
+	}
+	if strings.Contains(plain, "proxy_detected") {
+		t.Fatalf("false 不得落键: %s", plain)
 	}
 
 	if _, err := ParseSignal(`{"v":99}`); err == nil {

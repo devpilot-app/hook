@@ -51,6 +51,10 @@ type Options struct {
 	// SSHFingerprints 注入本机 sshd 指纹读取（cli 层绑定
 	// agent.ReadSSHFingerprints；引擎不直接依赖 agent 包，测试可注入假值）。
 	SSHFingerprints func() []string
+	// LocalAddrs 注入本端接口地址表（answer 的 proxy_detected 检测源；
+	// nil = net.InterfaceAddrs。测试缝，同 Now 先例——真机可能有残留的
+	// fake-ip 接口，注入才能让测试不依赖环境）。
+	LocalAddrs func() []net.Addr
 	// SendSignal 注入信令出口（cli 层绑定 relayclient.SendSignal，经 WSS 发出）。
 	SendSignal func(wire.P2PSignal) error
 }
@@ -80,6 +84,14 @@ func NewEngine(opts Options) *Engine {
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
+	}
+	if opts.LocalAddrs == nil {
+		// InterfaceAddrs 带 error 返回值；检测失败按空表处理（漏报代理 =
+		// 落旧泛化文案，不误报）
+		opts.LocalAddrs = func() []net.Addr {
+			addrs, _ := net.InterfaceAddrs()
+			return addrs
+		}
 	}
 	return &Engine{opts: opts, log: opts.Logger, window: make(map[string]time.Time)}
 }
@@ -270,19 +282,23 @@ func (e *Engine) HandleOffer(sig wire.P2PSignal) {
 		}
 	}()
 
-	// 回 answer：hook 候选 + sshd 指纹（手机端 HostRecord 绑定依据）
+	// 回 answer：hook 候选 + sshd 指纹（手机端 HostRecord 绑定依据）+
+	// 代理 TUN 在场自报（手机端打洞失败时据此把文案指向 Mac 的代理）。
 	mappings := e.latestMappings()
 	addrs, stunNotes := pkgdirect.Collect(h, mappings)
 	hostAddrs := h.Addrs()
+	proxyDetected := pkgdirect.HasProxyFakeIP(e.opts.LocalAddrs())
 	e.log.Info("direct: answer assembled", "addrs", len(addrs), "mappings", len(mappings),
 		"stun", stunNotes,
-		"host_addrs", len(hostAddrs), "host_addrs_head", headStrs(hostAddrs, 3))
+		"host_addrs", len(hostAddrs), "host_addrs_head", headStrs(hostAddrs, 3),
+		"proxy_detected", proxyDetected)
 	answer := pkgdirect.Signal{
 		Version:         pkgdirect.SignalVersion,
 		Phase:           pkgdirect.PhaseAnswer,
 		PeerID:          h.PeerID().String(),
 		Addrs:           addrs,
 		SSHFingerprints: e.opts.SSHFingerprints(),
+		ProxyDetected:   proxyDetected,
 		TS:              e.opts.Now().Unix(),
 	}
 	text, err := answer.Marshal()

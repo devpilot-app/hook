@@ -53,6 +53,12 @@ func TestEngineOfferToPipe(t *testing.T) {
 		Now:             func() time.Time { return now },
 		SSHFingerprints: func() []string { return []string{"SHA256:fakefp"} },
 		SendSignal:      func(s wire.P2PSignal) error { answers <- s; return nil },
+		// 注入干净地址表：本机若真有 fake-ip 接口（开发机上 Shadowrocket 的
+		// utun），默认的 InterfaceAddrs 会让 proxy_detected 翻真，断言失去
+		// 确定性——本用例要钉的是「正常环境不带该位」
+		LocalAddrs: func() []net.Addr {
+			return []net.Addr{&net.IPNet{IP: net.ParseIP("192.168.1.134"), Mask: net.CIDRMask(24, 32)}}
+		},
 	})
 	ctx := context.Background()
 	if err := engine.Start(ctx); err != nil {
@@ -105,6 +111,9 @@ func TestEngineOfferToPipe(t *testing.T) {
 	}
 	if len(answer.SSHFingerprints) != 1 || answer.SSHFingerprints[0] != "SHA256:fakefp" {
 		t.Fatalf("fingerprints mismatch: %v", answer.SSHFingerprints)
+	}
+	if answer.ProxyDetected {
+		t.Fatal("干净地址表不得带 proxy_detected")
 	}
 
 	// 手机按 answer 互拨（hook 侧的互拨 goroutine 也在跑，双方交叉收敛）
@@ -164,6 +173,69 @@ func TestEngineOfferToPipe(t *testing.T) {
 			t.Fatalf("open stream + roundtrip: %v (8s 内未落到存活连接)", err)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestEngineAnswerCarriesProxyDetected answer 自报代理 TUN 在场：本端接口
+// 表有 fake-ip 段（198.18/15）地址时 ProxyDetected 必须置位——手机端据此
+// 把打洞失败文案指向 Mac 的代理（2026-12-09）。LocalAddrs 注入缝保证测试
+// 不依赖真机环境（同 TestEngineOfferToPipe 的干净表对照，双向都钉）。
+func TestEngineAnswerCarriesProxyDetected(t *testing.T) {
+	echoAddr := newEchoTCPServer(t)
+	now := time.Now()
+	answers := make(chan wire.P2PSignal, 2)
+	engine := NewEngine(Options{
+		DaemonID:        "dd_proxy",
+		SSHPort:         portOf(echoAddr),
+		Logger:          testLogger(t),
+		Now:             func() time.Time { return now },
+		SSHFingerprints: func() []string { return nil },
+		SendSignal:      func(s wire.P2PSignal) error { answers <- s; return nil },
+		LocalAddrs: func() []net.Addr {
+			// NE TUN 客户端在本机挂的 fake-ip 接口地址形态
+			return []net.Addr{&net.IPNet{IP: net.ParseIP("198.18.0.1"), Mask: net.CIDRMask(16, 32)}}
+		},
+	})
+	ctx := context.Background()
+	if err := engine.Start(ctx); err != nil {
+		t.Fatalf("engine start: %v", err)
+	}
+	defer engine.Stop()
+
+	phone, err := pkgdirect.New(pkgdirect.Options{})
+	if err != nil {
+		t.Fatalf("phone host: %v", err)
+	}
+	defer func() { _ = phone.Close() }()
+
+	offer := pkgdirect.Signal{
+		Version: pkgdirect.SignalVersion,
+		Phase:   pkgdirect.PhaseOffer,
+		PeerID:  phone.PeerID().String(),
+		Addrs:   phone.Addrs(),
+		TS:      now.Unix(),
+	}
+	text, err := offer.Marshal()
+	if err != nil {
+		t.Fatalf("marshal offer: %v", err)
+	}
+	engine.HandleOffer(wire.P2PSignal{
+		V: wire.Version, Kind: wire.KindP2PSignal, MsgID: "offer-proxy",
+		DaemonID: "dd_proxy", DeviceID: "dv_phone",
+		Body: text, TS: now.Unix(),
+	})
+
+	select {
+	case s := <-answers:
+		parsed, err := pkgdirect.ParseSignal(s.Body)
+		if err != nil {
+			t.Fatalf("answer body: %v", err)
+		}
+		if !parsed.ProxyDetected {
+			t.Fatal("fake-ip 接口在场时 answer 必须带 proxy_detected")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("answer did not arrive")
 	}
 }
 

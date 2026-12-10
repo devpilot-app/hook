@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -949,5 +951,358 @@ func TestPaneSubtreeMatch(t *testing.T) {
 		if got := paneSubtreeMatch(ctx, tc.pid, prof, tc.sessionID); got != tc.want {
 			t.Fatalf("%s: paneSubtreeMatch(%q,%q) = %v, want %v", tc.note, tc.pid, tc.sessionID, got, tc.want)
 		}
+	}
+}
+
+// --- pane 标题精锚(2026-12-10):引擎后台化的 Claude 会话定位 ---
+
+// writeTranscript 落一份含标题记录的假 transcript,返回路径。
+func writeTranscript(t *testing.T, lines ...string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// bgPaneStubs 是「引擎后台化」形态的 tmux/ps 桩:两个同项目 pane,pane 里
+// 只有 zsh→claude bg-spare 子树(argv 无 session id,现有 argv 精锚打不中),
+// 标题各不相同。activities 用参数控制(同分并列 / 分出胜负)。
+func bgPaneStubs(t *testing.T, activityA, activityB string, titleA, titleB string) {
+	t.Helper()
+	bin := t.TempDir()
+	tmuxStub := "#!/bin/sh\ncase \"$*\" in\n" +
+		"*list-panes*)" +
+		"printf 'alpha\\t0\\t/tmp/proj-x\\t1\\t1\\t" + activityA + "\\t4242\\t%%0\\t" + titleA + "\\n" +
+		"beta\\t0\\t/tmp/proj-x\\t1\\t1\\t" + activityB + "\\t4244\\t%%1\\t" + titleB + "\\n';;" +
+		"*)echo 'WRONG 9';;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(tmuxStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	psStub := "#!/bin/sh\ncat <<'EOF'\n" +
+		"  4242       1 -zsh\n" +
+		"  4243    4242 claude bg-spare --bg-spare /tmp/cc-daemon-501/d848199c/spare/d4ca5da3.claim.sock\n" +
+		"  4244       1 -zsh\n" +
+		"  4245    4244 claude bg-spare --bg-spare /tmp/cc-daemon-501/d848199c/spare/e4ee7412.claim.sock\n" +
+		"EOF\n"
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(psStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUX", "")
+	t.Setenv("CLAUDE_PROJECT_DIR", "")
+}
+
+// hookStopPost 以 Stop 事件跑一遍 runHook,抓回 tmux 相关 header。
+func hookStopPost(t *testing.T, sessionID, transcriptPath string) (session, window, pane, guess string) {
+	t.Helper()
+	var sessionH, windowH, paneH, guessH string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sessionH = r.Header.Get("X-DevPilot-Tmux-Session")
+		windowH = r.Header.Get("X-DevPilot-Tmux-Window")
+		paneH = r.Header.Get("X-DevPilot-Tmux-Pane")
+		guessH = r.Header.Get("X-DevPilot-Tmux-Guess")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	paths, _ := newTestPaths(t, portOf(t, srv.URL))
+	body := `{"session_id":"` + sessionID + `","hook_event_name":"Stop","cwd":"/tmp/proj-x"`
+	if transcriptPath != "" {
+		body += `,"transcript_path":"` + transcriptPath + `"`
+	}
+	body += `}`
+	var stdout, stderr bytes.Buffer
+	runHook([]string{"--dir", paths.Dir, "claude"}, strings.NewReader(body), &stdout, &stderr)
+	return sessionH, windowH, paneH, guessH
+}
+
+// TestHookTmuxTitleAnchorBgWorker 引擎后台化(claude bg,argv 无 session id)
+// 的会话靠 pane 标题精锚:pane 标题(= Claude Code 写的会话标题)与 transcript
+// 里最后一条标题记录唯一相等 → 直接命中该 pane,且不带 guess 标记(确凿证据)。
+func TestHookTmuxTitleAnchorBgWorker(t *testing.T) {
+	bgPaneStubs(t, "50", "50", "Alpha card", "Beta card")
+	transcript := writeTranscript(t,
+		`{"type":"ai-title","aiTitle":"Alpha card","sessionId":"aaa"}`,
+		`{"type":"some-record","data":"filler"}`,
+		`{"type":"ai-title","aiTitle":"Beta card","sessionId":"bbb"}`)
+	session, window, pane, guess := hookStopPost(t, "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
+	if session != "beta" || window != "0" || pane != "%1" {
+		t.Fatalf("session/window/pane = %q/%q/%q, want beta/0/%%1(标题精锚)", session, window, pane)
+	}
+	if guess != "" {
+		t.Fatalf("标题精锚是确凿证据,不应带 guess 标记")
+	}
+}
+
+// TestHookTmuxTitleAnchorAgentNameFallback transcript 只有 agent-name 记录
+// (无 ai-title)时同样精锚。
+func TestHookTmuxTitleAnchorAgentNameFallback(t *testing.T) {
+	bgPaneStubs(t, "50", "50", "Alpha card", "Beta card")
+	transcript := writeTranscript(t, `{"type":"agent-name","agentName":"Beta card","sessionId":"bbb"}`)
+	session, _, _, guess := hookStopPost(t, "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
+	if session != "beta" {
+		t.Fatalf("session = %q, want beta(agent-name 回落)", session)
+	}
+	if guess != "" {
+		t.Fatalf("不应带 guess 标记")
+	}
+}
+
+// TestHookTmuxTitleAnchorAmbiguous 两个 pane 标题相同 → 证据不唯一,回落
+// 推断级;同分并列时推断级也放弃 → 不带任何 tmux header。
+func TestHookTmuxTitleAnchorAmbiguous(t *testing.T) {
+	bgPaneStubs(t, "50", "50", "Same card", "Same card")
+	transcript := writeTranscript(t, `{"type":"ai-title","aiTitle":"Same card","sessionId":"aaa"}`)
+	session, _, _, guess := hookStopPost(t, "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
+	if session != "" || guess != "" {
+		t.Fatalf("session/guess = %q/%q, want 都为空(标题并列 + 推断并列,放弃)", session, guess)
+	}
+}
+
+// TestHookTmuxTitleAnchorNeedsSubtreeAgent 标题命中的 pane 子树里没有 agent
+// 进程时不得采纳(ps 终验在前);另一 pane 有 agent 但标题不符 → 只剩单候选,
+// 走推断级(带 guess 标记)。
+func TestHookTmuxTitleAnchorNeedsSubtreeAgent(t *testing.T) {
+	bin := t.TempDir()
+	tmuxStub := "#!/bin/sh\ncase \"$*\" in\n" +
+		"*list-panes*)" +
+		"printf 'alpha\\t0\\t/tmp/proj-x\\t1\\t1\\t50\\t4242\\t%%0\\tAlpha card\\n" +
+		"beta\\t0\\t/tmp/proj-x\\t1\\t1\\t99\\t4244\\t%%1\\tBeta card\\n';;" +
+		"*)echo 'WRONG 9';;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(tmuxStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 4242(标题命中 pane)子树无 agent;4244 有 claude。
+	psStub := "#!/bin/sh\ncat <<'EOF'\n" +
+		"  4242       1 -zsh\n" +
+		"  4244       1 -zsh\n" +
+		"  4245    4244 claude bg-spare --bg-spare /tmp/cc.sock\n" +
+		"EOF\n"
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(psStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUX", "")
+	t.Setenv("CLAUDE_PROJECT_DIR", "")
+
+	transcript := writeTranscript(t, `{"type":"ai-title","aiTitle":"Alpha card","sessionId":"aaa"}`)
+	session, _, _, guess := hookStopPost(t, "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
+	if session != "beta" {
+		t.Fatalf("session = %q, want beta(无 agent 子树的标题命中不采纳,回落推断)", session)
+	}
+	if guess == "" {
+		t.Fatalf("推断级结果应带 guess 标记")
+	}
+}
+
+// TestHookTmuxGuessHeaderOnConverge 无标题证据(transcript_path 缺席)时走
+// 原推断级收敛:header 照带,但必须带 guess 标记——daemon 据此不覆盖已有锚点。
+func TestHookTmuxGuessHeaderOnConverge(t *testing.T) {
+	bgPaneStubs(t, "50", "99", "Alpha card", "Beta card")
+	session, _, pane, guess := hookStopPost(t, "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", "")
+	if session != "beta" || pane != "%1" {
+		t.Fatalf("session/pane = %q/%q, want beta/%%1(activity 决胜)", session, pane)
+	}
+	if guess != "1" {
+		t.Fatalf("推断级结果应带 guess=1 标记,实际 %q", guess)
+	}
+}
+
+// TestHookTmuxTitleAnchorClaudeOnly 标题证据仅对 claude 生效:codex 的
+// transcript 没有这套记录,即使 pane 标题碰巧相同也不采纳(回落推断级)。
+func TestHookTmuxTitleAnchorClaudeOnly(t *testing.T) {
+	bin := t.TempDir()
+	tmuxStub := "#!/bin/sh\ncase \"$*\" in\n" +
+		"*list-panes*)" +
+		"printf 'alpha\\t0\\t/tmp/proj-x\\t1\\t1\\t50\\t4242\\t%%0\\tAlpha card\\n" +
+		"beta\\t0\\t/tmp/proj-x\\t1\\t1\\t99\\t4244\\t%%1\\tBeta card\\n';;" +
+		"*)echo 'WRONG 9';;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(tmuxStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	psStub := "#!/bin/sh\ncat <<'EOF'\n" +
+		"  4242       1 -zsh\n" +
+		"  4243    4242 codex\n" +
+		"  4244       1 -zsh\n" +
+		"  4245    4244 codex\n" +
+		"EOF\n"
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(psStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUX", "")
+	t.Setenv("CLAUDE_PROJECT_DIR", "")
+
+	transcript := writeTranscript(t, `{"type":"ai-title","aiTitle":"Beta card","sessionId":"bbb"}`)
+	var session, guess string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		session = r.Header.Get("X-DevPilot-Tmux-Session")
+		guess = r.Header.Get("X-DevPilot-Tmux-Guess")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	paths, _ := newTestPaths(t, portOf(t, srv.URL))
+	body := `{"session_id":"cc07dd44-94e3-40d3-8e1a-5119769ecf6b","hook_event_name":"Stop","cwd":"/tmp/proj-x","transcript_path":"` + transcript + `"}`
+	var stdout, stderr bytes.Buffer
+	runHook([]string{"--dir", paths.Dir, "codex"}, strings.NewReader(body), &stdout, &stderr)
+	if session != "beta" || guess != "1" {
+		t.Fatalf("session/guess = %q/%q, want beta/1(codex 不吃标题证据,走推断级)", session, guess)
+	}
+}
+
+// TestNormalizePaneTitle pane 标题归一:剥行首装饰字符(含旋转指示符字形
+// 变体)后比较。
+func TestNormalizePaneTitle(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"固定UDP端口绕过relay方案", "固定UDP端口绕过relay方案"},
+		{"✳ Toast对齐", "Toast对齐"},
+		{"✻ Toast对齐", "Toast对齐"},
+		{"· star", "star"},
+		{"  ✳ spaced  ", "spaced"},
+		{"[bracketed]", "bracketed]"},
+		{"", ""},
+		{"   ", ""},
+		{"···", ""},
+	}
+	for _, tc := range cases {
+		if got := normalizePaneTitle(tc.in); got != tc.want {
+			t.Fatalf("normalizePaneTitle(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestSessionDisplayTitles transcript 标题提取:最后一条记录为准、损坏行
+// 跳过、agent-name 回落、去重保序;文件缺失返回空。
+func TestSessionDisplayTitles(t *testing.T) {
+	p := writeTranscript(t,
+		`{"type":"ai-title","aiTitle":"old title","sessionId":"a"}`,
+		`not json at all`,
+		`{"type":"ai-title","aiTitle":"","sessionId":"b"}`,
+		`{"type":"agent-name","agentName":"named","sessionId":"c"}`,
+		`{"type":"ai-title","aiTitle":"new title","sessionId":"d"}`,
+		`{"type":"agent-name","agentName":"new title","sessionId":"e"}`)
+	got := sessionDisplayTitles(p)
+	if len(got) != 1 || got[0] != "new title" {
+		t.Fatalf("titles = %q, want [new title](最后一条为准,同值去重)", got)
+	}
+
+	p2 := writeTranscript(t, `{"type":"agent-name","agentName":"only agent","sessionId":"x"}`)
+	got2 := sessionDisplayTitles(p2)
+	if len(got2) != 1 || got2[0] != "only agent" {
+		t.Fatalf("titles = %q, want [only agent]", got2)
+	}
+
+	if got := sessionDisplayTitles(filepath.Join(t.TempDir(), "missing.jsonl")); got != nil {
+		t.Fatalf("缺失文件应返回 nil,实际 %q", got)
+	}
+}
+
+// TestParsePaneProjectRowsTitle 第 9 列 pane 标题随行解析;老 8 列输出
+// (无标题列)照常工作,标题为空。
+func TestParsePaneProjectRowsTitle(t *testing.T) {
+	nine := "main\t2\t/tmp/p\t1\t1\t50\t4242\t%3\t✳ My card\n"
+	rows := parsePaneProjectRows(nine, "/tmp/p")
+	if len(rows) != 1 {
+		t.Fatalf("候选数 = %d, want 1", len(rows))
+	}
+	if rows[0].title != "✳ My card" || rows[0].info.pane != "%3" {
+		t.Fatalf("9 列解析 = %+v", rows[0])
+	}
+	eight := "main\t2\t/tmp/p\t1\t1\t50\t4242\t%3\n"
+	rows = parsePaneProjectRows(eight, "/tmp/p")
+	if len(rows) != 1 || rows[0].title != "" {
+		t.Fatalf("8 列兼容解析 = %+v, want title 空", rows)
+	}
+}
+
+// TestPaneByTitle 纯函数:唯一相等才命中;零命中 / 多命中 / 空标题不猜。
+func TestPaneByTitle(t *testing.T) {
+	row := func(session, title string) paneProjectRow {
+		return paneProjectRow{info: tmuxInfo{session: session}, title: title}
+	}
+	rows := []paneProjectRow{row("alpha", "✳ A card"), row("beta", "B card")}
+	if hit, ok := paneByTitle(rows, []string{"A card"}); !ok || hit.info.session != "alpha" {
+		t.Fatalf("唯一命中 = %+v %v, want alpha", hit, ok)
+	}
+	if _, ok := paneByTitle(rows, []string{"nope"}); ok {
+		t.Fatalf("零命中不应命中")
+	}
+	if _, ok := paneByTitle([]paneProjectRow{row("a", "same"), row("b", "same")}, []string{"same"}); ok {
+		t.Fatalf("多命中不应命中")
+	}
+	if _, ok := paneByTitle([]paneProjectRow{row("a", "")}, []string{""}); ok {
+		t.Fatalf("空标题不参与匹配")
+	}
+}
+
+// TestLiveTmuxPaneByProject 是 opt-in 真环境用例(DEVPILOT_HOOK_LIVE_TMUX=1,
+// 只读:tmux list-panes + ps + 读 transcript):对本机 ~/.claude/projects 下
+// 指定项目目录的每个会话跑真实 paneByProject,断言返回的 tmux 会话名都真实
+// 存在,并打印「会话 → pane」映射供人工核对(2026-12-10 后台会话锚点修复的
+// 真机验证入口)。用法:
+//
+//	DEVPILOT_HOOK_LIVE_TMUX=1 \
+//	DEVPILOT_HOOK_LIVE_PROJECT=/Users/eric/Desktop/DevPilot_App \
+//	GOWORK=off go test ./internal/cli -run TestLiveTmuxPaneByProject -v
+func TestLiveTmuxPaneByProject(t *testing.T) {
+	if os.Getenv("DEVPILOT_HOOK_LIVE_TMUX") == "" {
+		t.Skip("需 DEVPILOT_HOOK_LIVE_TMUX=1(真环境只读探测)")
+	}
+	project := os.Getenv("DEVPILOT_HOOK_LIVE_PROJECT")
+	if project == "" {
+		t.Skip("需 DEVPILOT_HOOK_LIVE_PROJECT=<项目根>")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(home, ".claude", "projects")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	found := 0
+	for _, dir := range entries {
+		if !dir.IsDir() {
+			continue
+		}
+		files, err := os.ReadDir(filepath.Join(root, dir.Name()))
+		if err != nil {
+			continue
+		}
+		for _, f := range files {
+			name := f.Name()
+			if !strings.HasSuffix(name, ".jsonl") {
+				continue
+			}
+			sid := strings.TrimSuffix(name, ".jsonl")
+			if len(sid) < 8 {
+				continue
+			}
+			path := filepath.Join(root, dir.Name(), name)
+			info := paneByProject(ctx, project, "claude", sid, path)
+			if info.session == "" {
+				continue
+			}
+			found++
+			guessMark := ""
+			if info.guessed {
+				guessMark = " (guess)"
+			}
+			t.Logf("%s → session=%q window=%q pane=%q%s", sid[:8], info.session, info.window, info.pane, guessMark)
+			// 返回的会话名必须真实存在(list-panes 全集),防止解析漂移。
+			out, err := exec.Command("tmux", "list-sessions", "-F", "#{session_name}").Output()
+			if err != nil {
+				t.Fatalf("tmux list-sessions: %v", err)
+			}
+			if !slices.Contains(strings.Split(strings.TrimSpace(string(out)), "\n"), info.session) {
+				t.Fatalf("探到的会话名 %q 不在 list-sessions 输出里", info.session)
+			}
+		}
+	}
+	if found == 0 {
+		t.Log("本机当前没有可归属的同项目 pane(可能都探空)——人工核对 tmux 状态")
 	}
 }

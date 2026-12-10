@@ -46,14 +46,14 @@ type Params struct {
 	// 告知 + 导航）；关掉后退化成 tool_running 遥测，不发卡。
 	DisableAnswerQuestions bool
 	Adapters               map[wire.Agent]agent.Adapter
-	Registry          *event.Registry
+	Registry               *event.Registry
 	// Calls 是 tool_use_id ↔ 审批的关联索引；nil 时 New 自建（测试路径）。
 	// serve 把同一实例交给 janitor 做 TTL 清扫。
-	Calls             *event.CallIndex
-	WAL               *queue.WAL
-	Publisher         Publisher
-	Now               func() time.Time
-	Logger            *slog.Logger
+	Calls     *event.CallIndex
+	WAL       *queue.WAL
+	Publisher Publisher
+	Now       func() time.Time
+	Logger    *slog.Logger
 	// HostInfo 返回主机身份快照(serve 维护的 provider,含 TTL 刷新);
 	// nil 时跳过盖章(测试/旧路径)。
 	HostInfo func() agent.HostInfo
@@ -142,13 +142,13 @@ func New(p Params) (*Server, error) {
 		p.Logger = slog.Default()
 	}
 	return &Server{
-		p:          p,
-		throttle:   event.NewThrottle(p.ToolEventInterval),
-		log:        p.Logger,
-		addr:       p.Addr,
-		anchors:    make(map[string]sessionAnchor),
+		p:           p,
+		throttle:    event.NewThrottle(p.ToolEventInterval),
+		log:         p.Logger,
+		addr:        p.Addr,
+		anchors:     make(map[string]sessionAnchor),
 		notifyCards: make(map[string]wire.Envelope),
-		calls:      p.Calls,
+		calls:       p.Calls,
 	}, nil
 }
 
@@ -489,6 +489,9 @@ func (s *Server) stampHostContext(env *wire.Envelope, in agent.Input, anchor ses
 // resolveAnchor 合并本次事件的 header 与会话缓存，返回该会话的归属：
 //   - header 带了 tmux 坐标 / 项目根 → 以它为准并刷新缓存（探到了就是
 //     最新真值）；
+//   - header 带的是深探推断（X-DevPilot-Tmux-Guess）而缓存仍有锚 → 沿用
+//     缓存：推断是「同项目里挑一个」，随客户端附着情况漂，不得冲掉之前
+//     的确凿证据；缓存为空时推断照收（聊胜于无，且后续确凿证据仍可覆盖）；
 //   - header 没带而缓存仍在保留期内 → 用缓存兜底；
 //   - 两者皆空（会话真的不在 tmux 附近）→ 空锚点，宁缺毋滥。
 //
@@ -506,6 +509,7 @@ func (s *Server) resolveAnchor(r *http.Request, sessionID string, now time.Time)
 		// 没有会话名时窗口号/窗格 id 无处可挂，不单独带出。
 		tmux = tmuxAnchor{}
 	}
+	guess := tmux.session != "" && strings.TrimSpace(r.Header.Get("X-DevPilot-Tmux-Guess")) != ""
 	anchor := sessionAnchor{
 		projectDir: strings.TrimSpace(r.Header.Get("X-DevPilot-Project-Dir")),
 		tmux:       tmux,
@@ -522,6 +526,8 @@ func (s *Server) resolveAnchor(r *http.Request, sessionID string, now time.Time)
 		anchor.projectDir = cached.projectDir
 	}
 	if anchor.tmux.session == "" {
+		anchor.tmux = cached.tmux
+	} else if guess && cached.tmux.session != "" {
 		anchor.tmux = cached.tmux
 	}
 	if anchor.projectDir == "" && anchor.tmux.session == "" {

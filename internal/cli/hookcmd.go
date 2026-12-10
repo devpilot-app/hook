@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -10,9 +12,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/devpilot-app/apns/pkg/wire"
 	"github.com/devpilot-app/hook/internal/adapters"
@@ -123,6 +128,10 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if info.pane != "" {
 			req.Header.Set("X-DevPilot-Tmux-Pane", info.pane)
 		}
+		// 推断结果带 guess 标记:daemon 据此不让它覆盖已有的会话锚点。
+		if info.guessed {
+			req.Header.Set("X-DevPilot-Tmux-Guess", "1")
+		}
 	}
 	if projectDir != "" {
 		req.Header.Set("X-DevPilot-Project-Dir", projectDir)
@@ -163,6 +172,11 @@ type tmuxInfo struct {
 	// 窗口；同窗口多窗格时 App 据此把焦点落到对的窗格。老 tmux / 桩输出
 	// 没有这一列时为空，App 回落「只到窗口」。
 	pane string
+	// guessed 标记本次定位是深探收敛的「推断」而非确凿证据（convergePaneRows
+	// 产出）。tty 锚、display-message、argv 会话 id、pane 标题精锚都不置位。
+	// 推断结果经 X-DevPilot-Tmux-Guess header 上报,网关不会让它覆盖已有的
+	// 会话锚点——它随客户端附着情况漂,而锚点必须稳定(2026-12-10)。
+	guessed bool
 }
 
 // tmuxProbe 探测当前 tmux 会话名与窗口号(经专用 header 传给 daemon,由
@@ -199,6 +213,12 @@ type tmuxInfo struct {
 //     进程——「pane_current_command == agent 且 pane_current_path ==
 //     项目根」即可恢复归属(paneByProject)。全落空 = 真不在 tmux
 //     附近,不带 header,网关按无会话处理(宁缺毋滥)。
+//  4. pane 标题精锚(claude 专属,深探内部):Claude Code 把会话标题写进
+//     终端标题(tmux pane_title 可见),而标题就记在 hook 输入的
+//     transcript_path 里(ai-title / agent-name 记录)。引擎后台化的
+//     Claude 会话(bg 模式,argv 无 session id)靠它定位到真实 pane;
+//     同项目多候选时标题唯一相等才算命中,推断级收敛只是兜底(converge
+//     产出带 guess 标记,不会覆盖已有锚点)。
 func tmuxProbe(body []byte, cfg *config.Config, agentName, projectDir string) tmuxInfo {
 	// 事件名已按 agent 档案归一化(Gemini Notification → PermissionRequest
 	// 等),白名单只认六规范名,对新 agent 自动生效。
@@ -232,7 +252,7 @@ func tmuxProbe(body []byte, cfg *config.Config, agentName, projectDir string) tm
 		}
 	}
 	in.ProjectDir = projectDir
-	return paneByProject(ctx, agent.ProjectRoot(in), agentName, in.SessionID)
+	return paneByProject(ctx, agent.ProjectRoot(in), agentName, in.SessionID, in.TranscriptPath)
 }
 
 // ancestorTTY 沿进程树向上找最近一个带控制 tty 的祖先,返回归一化 tty
@@ -348,7 +368,7 @@ func paneIDColumn(parts []string, idx int) string {
 // ——pane_current_command 在 macOS tmux 上报的是可执行文件 basename
 // (claude 装在 versions/2.1.325 时报 "2.1.325"),且同目录裸 zsh 也会
 // 被 cwd 命中,只有 argv0 可靠。
-func paneByProject(ctx context.Context, projectRoot, agentName, sessionID string) tmuxInfo {
+func paneByProject(ctx context.Context, projectRoot, agentName, sessionID, transcriptPath string) tmuxInfo {
 	target := normalizeProjPath(projectRoot)
 	if target == "" || strings.TrimSpace(agentName) == "" {
 		return tmuxInfo{} // 线索缺位无从归属,不猜
@@ -358,7 +378,7 @@ func paneByProject(ctx context.Context, projectRoot, agentName, sessionID string
 		return tmuxInfo{} // 未登记的 agent 无进程指纹,不猜
 	}
 	out, err := exec.CommandContext(ctx, "tmux", "list-panes", "-a", "-F",
-		"#{session_name}\t#{window_index}\t#{pane_current_path}\t#{window_active}\t#{session_attached}\t#{window_activity}\t#{pane_pid}\t#{pane_id}").Output()
+		"#{session_name}\t#{window_index}\t#{pane_current_path}\t#{window_active}\t#{session_attached}\t#{window_activity}\t#{pane_pid}\t#{pane_id}\t#{pane_title}").Output()
 	if err != nil {
 		return tmuxInfo{}
 	}
@@ -380,7 +400,108 @@ func paneByProject(ctx context.Context, projectRoot, agentName, sessionID string
 	if len(sessionHits) > 1 {
 		return tmuxInfo{}
 	}
+	// 标题精锚:引擎后台化的 Claude 会话(claude bg)argv 里没有 session id,
+	// 上面的精锚永不命中;pane 标题由 Claude Code 写成会话标题,transcript
+	// 里就有同一份——唯一相等即确定性归属。只在多候选时才读标题文件
+	// (单候选直接收敛,常规路径不付读盘成本);非 claude 不读(其他 agent
+	// 的 transcript 没有这套记录)。
+	if len(agentHits) >= 2 && prof.Wire == wire.AgentClaude &&
+		strings.TrimSpace(transcriptPath) != "" {
+		if hit, ok := paneByTitle(agentHits, sessionDisplayTitles(transcriptPath)); ok {
+			return hit.info
+		}
+	}
 	return convergePaneRows(agentHits)
+}
+
+// paneByTitle 在已过 ps 终验的候选里按 pane 标题精锚:候选标题归一后与会话
+// 标题集合唯一相等才算命中;零命中或多命中返回 false,交回推断级收敛。
+func paneByTitle(rows []paneProjectRow, titles []string) (paneProjectRow, bool) {
+	if len(rows) == 0 || len(titles) == 0 {
+		return paneProjectRow{}, false
+	}
+	var hits []paneProjectRow
+	for _, row := range rows {
+		if title := normalizePaneTitle(row.title); title != "" && slices.Contains(titles, title) {
+			hits = append(hits, row)
+		}
+	}
+	if len(hits) == 1 {
+		return hits[0], true
+	}
+	return paneProjectRow{}, false
+}
+
+// sessionTitleMaxScan 是标题扫描的单文件读取上限。transcript 是行式 JSON,
+// 逐行流式读、只留两个标题值,内存与行长度无关;256MB 覆盖真实会话的
+// 量级(记录写在进程重启/标题变化处,不一定靠近文件尾,不能只读尾部)。
+const sessionTitleMaxScan = 256 << 20
+
+// sessionDisplayTitles 从 Claude Code transcript 取会话标题候选:最后一条
+// {"type":"ai-title"} 的 aiTitle 与最后一条 {"type":"agent-name"} 的
+// agentName(去空去重,ai-title 在前)。文件缺失/损坏行跳过/超限截断都
+// 尽力而为——标题只是归属证据之一,取不到就走原收敛路径。
+func sessionDisplayTitles(transcriptPath string) []string {
+	f, err := os.Open(transcriptPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err == nil && fi.Size() > sessionTitleMaxScan {
+		if _, err := f.Seek(-sessionTitleMaxScan, io.SeekEnd); err != nil {
+			_, _ = f.Seek(0, io.SeekStart) // seek 失败退回全量流式读
+		}
+	}
+	var lastAI, lastAgent string
+	br := bufio.NewReaderSize(f, 1<<16)
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 && (bytes.Contains(line, []byte(`"ai-title"`)) || bytes.Contains(line, []byte(`"agent-name"`))) {
+			var rec struct {
+				Type      string `json:"type"`
+				AITitle   string `json:"aiTitle"`
+				AgentName string `json:"agentName"`
+			}
+			if json.Unmarshal(line, &rec) == nil {
+				switch rec.Type {
+				case "ai-title":
+					if rec.AITitle != "" {
+						lastAI = rec.AITitle
+					}
+				case "agent-name":
+					if rec.AgentName != "" {
+						lastAgent = rec.AgentName
+					}
+				}
+			}
+		}
+		if err != nil {
+			break // EOF 或读错误:已有的值就是能拿到的全部
+		}
+	}
+	var out []string
+	for _, t := range []string{lastAI, lastAgent} {
+		if t != "" && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// normalizePaneTitle 归一 tmux pane 标题:剥掉行首的装饰字符后取剩余部分。
+// Claude Code 空闲时标题是裸会话名,工作中加「✳/✻…」旋转指示符(字形随
+// 动画轮换,枚举追不全)——标题只用于相等比较,两侧走同一规则,剥到首个
+// 字母/数字即可,不损失区分度。
+func normalizePaneTitle(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			break
+		}
+		s = s[size:]
+	}
+	return strings.TrimSpace(s)
 }
 
 // paneProjectRow 是深探探针的一行候选与收敛权重。
@@ -390,13 +511,15 @@ type paneProjectRow struct {
 	attached bool  // 会话有客户端挂载(终端开着 / DevPilot attach 中)
 	activity int64 // 窗口最后活跃 epoch,越大越新
 	pid      string
+	title    string // pane 标题(Claude Code 写的是会话标题,可带 ✳ 工作标记)
 }
 
 // parsePaneProjectRows 解析 list-panes 输出并按项目根预筛(纯函数,测试钉)。
-// 行格式 8 列:session \t window \t path \t window_active \t attached
-// \t activity \t pane_pid \t pane_id(末列可选)。session_name 禁含 `:`,
-// `\t` 分列不受名字内空格影响;path 归一(/private 前缀/尾斜杠)后按
-// sameProjectPath 比对。
+// 行格式 9 列:session \t window \t path \t window_active \t attached
+// \t activity \t pane_pid \t pane_id \t pane_title(末两列可选,老 tmux /
+// 旧桩输出缺列时窗格 id 与标题为空)。session_name 禁含 `:`,`\t` 分列不受
+// 名字内空格影响;title 列即含 `\t` 也落进末段(SplitN 收尾);path 归一
+// (/private 前缀/尾斜杠)后按 sameProjectPath 比对。
 func parsePaneProjectRows(out, cwd string) []paneProjectRow {
 	target := normalizeProjPath(cwd)
 	if target == "" {
@@ -404,7 +527,7 @@ func parsePaneProjectRows(out, cwd string) []paneProjectRow {
 	}
 	var rows []paneProjectRow
 	for line := range strings.SplitSeq(out, "\n") {
-		parts := strings.SplitN(line, "\t", 8)
+		parts := strings.SplitN(line, "\t", 9)
 		if len(parts) < 7 || parts[0] == "" {
 			continue
 		}
@@ -422,9 +545,18 @@ func parsePaneProjectRows(out, cwd string) []paneProjectRow {
 			attached: parts[4] != "0" && parts[4] != "",
 			activity: parseProjEpoch(parts[5]),
 			pid:      strings.TrimSpace(parts[6]),
+			title:    paneTitleColumn(parts),
 		})
 	}
 	return rows
+}
+
+// paneTitleColumn 取第 9 列(SplitN 收尾段)的 pane 标题;缺列返回空。
+func paneTitleColumn(parts []string) string {
+	if len(parts) < 9 {
+		return ""
+	}
+	return parts[8]
 }
 
 // sameProjectPath 判 pane 当前目录是否就是项目根 target:全等,或 pane 目录
@@ -579,7 +711,9 @@ func looksLikeCodePath(tok string) bool {
 
 // convergePaneRows 收敛唯一归属(纯函数,测试钉):active > attached >
 // activity 三级排序(用户正在看的 pane 最可信);仍并列 = 同项目多开
-// 会话,归属不明 → 放弃(错路由比缺线索糟)。
+// 会话,归属不明 → 放弃(错路由比缺线索糟)。产出标记 guessed:这是
+// 「同项目里挑一个」的推断,不是确凿证据——网关不会让它覆盖已有的
+// 会话锚点(2026-12-10:同项目多 pane 时它随客户端附着情况漂)。
 func convergePaneRows(rows []paneProjectRow) tmuxInfo {
 	if len(rows) == 0 {
 		return tmuxInfo{}
@@ -596,6 +730,7 @@ func convergePaneRows(rows []paneProjectRow) tmuxInfo {
 	if tied {
 		return tmuxInfo{}
 	}
+	best.info.guessed = true
 	return best.info
 }
 

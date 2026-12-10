@@ -131,6 +131,7 @@ type reqOpts struct {
 	tmux       string
 	tmuxWin    string
 	tmuxPane   string
+	tmuxGuess  string
 	projectDir string
 }
 
@@ -168,6 +169,9 @@ func (e *testEnv) do(t *testing.T, o reqOpts) (*http.Response, []byte) {
 	}
 	if o.tmuxPane != "" {
 		req.Header.Set("X-DevPilot-Tmux-Pane", o.tmuxPane)
+	}
+	if o.tmuxGuess != "" {
+		req.Header.Set("X-DevPilot-Tmux-Guess", o.tmuxGuess)
 	}
 	if o.projectDir != "" {
 		req.Header.Set("X-DevPilot-Project-Dir", o.projectDir)
@@ -567,6 +571,44 @@ func TestSessionEndForgetsAnchor(t *testing.T) {
 	again := e.wal.Pending()[e.wal.Len()-1]
 	if again.Payload.TmuxSession != "" {
 		t.Fatalf("会话结束后锚点应清除，实际仍带 tmux=%q", again.Payload.TmuxSession)
+	}
+}
+
+// TestAnchorGuessNeverOverwritesCached 深探推断（X-DevPilot-Tmux-Guess）不
+// 覆盖已有会话锚点：推断随 tmux 客户端附着情况漂（2026-12-10 真机：同项目
+// 多 pane 时卡片在「错的/没有」之间摆），缓存里的锚点可能来自 tty 锚等确凿
+// 证据，两者冲突时信缓存；缓存为空时推断照收，后续确凿证据仍可覆盖。
+func TestAnchorGuessNeverOverwritesCached(t *testing.T) {
+	e := newTestEnv(t, 2*time.Minute, 0)
+	body := []byte(`{"session_id":"sess_guess","hook_event_name":"Stop","cwd":"/tmp/p"}`)
+	stamped := func() (string, string, string) {
+		t.Helper()
+		env := e.wal.Pending()[e.wal.Len()-1]
+		return env.Payload.TmuxSession, env.Payload.TmuxWindow, env.Payload.TmuxPane
+	}
+
+	// ① 确凿证据建锚。
+	e.do(t, reqOpts{agent: "claude", token: testToken, tmux: "0", tmuxWin: "0", tmuxPane: "%0", body: body})
+	if s, w, p := stamped(); s != "0" || w != "0" || p != "%0" {
+		t.Fatalf("确凿建锚 = %s/%s/%s, want 0/0/%%0", s, w, p)
+	}
+	// ② 同会话推断给出不同 pane → 沿用缓存。
+	e.do(t, reqOpts{agent: "claude", token: testToken, tmux: "9", tmuxWin: "5", tmuxPane: "%9",
+		tmuxGuess: "1", body: body})
+	if s, w, p := stamped(); s != "0" || w != "0" || p != "%0" {
+		t.Fatalf("推断不得覆盖缓存 = %s/%s/%s, want 0/0/%%0", s, w, p)
+	}
+	// ③ 确凿证据（无 guess 标记）→ 覆盖。
+	e.do(t, reqOpts{agent: "claude", token: testToken, tmux: "2", tmuxWin: "1", tmuxPane: "%2", body: body})
+	if s, w, p := stamped(); s != "2" || w != "1" || p != "%2" {
+		t.Fatalf("确凿证据应覆盖 = %s/%s/%s, want 2/1/%%2", s, w, p)
+	}
+	// ④ 另一条会话缓存为空 → 推断照收。
+	other := []byte(`{"session_id":"sess_guess2","hook_event_name":"Stop","cwd":"/tmp/q"}`)
+	e.do(t, reqOpts{agent: "claude", token: testToken, tmux: "7", tmuxWin: "3", tmuxPane: "%7",
+		tmuxGuess: "1", body: other})
+	if s, w, p := stamped(); s != "7" || w != "3" || p != "%7" {
+		t.Fatalf("空缓存时推断应照收 = %s/%s/%s, want 7/3/%%7", s, w, p)
 	}
 }
 

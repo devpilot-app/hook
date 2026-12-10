@@ -188,9 +188,10 @@ func New(opts Options) (*Host, error) {
 	return &Host{h: h, quicReuse: stashed, quicPort: udpPort}, nil
 }
 
-// ReachableAddrs 过滤出可对外通告的地址：去 loopback / link-local / fake-ip
-// 段（198.18/15 代理 TUN 假地址），只保留含 quic-v1 的 multiaddr（打洞语义
-// 只在 QUIC 上定义）。
+// ReachableAddrs 过滤出可对外通告的地址：去 loopback / link-local / ULA /
+// fake-ip 段（198.18/15 代理 TUN 假地址；ULA 含代理客户端给 TUN 配的手工
+// fd00::/8——2026-12-10 SR 真机实证漏进候选），只保留含 quic-v1 的
+// multiaddr（打洞语义只在 QUIC 上定义）。
 func ReachableAddrs(h *Host) []string {
 	out := make([]string, 0, len(h.h.Addrs()))
 	for _, m := range h.h.Addrs() {
@@ -198,7 +199,7 @@ func ReachableAddrs(h *Host) []string {
 		if err != nil {
 			continue
 		}
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || IsProxyFakeIP(ip) {
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || IsProxyFakeIP(ip) || IsULA(ip) {
 			continue
 		}
 		hasQuic := false

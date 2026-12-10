@@ -74,6 +74,31 @@ func TestHasProxyFakeIP(t *testing.T) {
 	}
 }
 
+// TestIsULA 表驱动：fc00::/7（fc00–fdff）判 ULA——代理 TUN 的手工 v6
+// （SR 实测 fd00:1234:ffff::10）落此段；GUA / 链路本地 / v4 / v4 映射不命中。
+func TestIsULA(t *testing.T) {
+	cases := []struct {
+		name string
+		ip   string
+		want bool
+	}{
+		{"SR TUN 实测形态", "fd00:1234:ffff::10", true},
+		{"fd 段上界", "fdff::1", true},
+		{"fc 段下界", "fc00::1", true},
+		{"GUA 不命中", "2408:823c:4e11:d180::1", false},
+		{"链路本地不命中（另有过滤）", "fe80::1", false},
+		{"组播不命中", "ff02::1", false},
+		{"v4 不命中", "192.168.1.134", false},
+		{"fake-ip v4 不命中（另有过滤）", "198.18.0.1", false},
+		{"nil", "<nil>", false},
+	}
+	for _, c := range cases {
+		if got := IsULA(net.ParseIP(c.ip)); got != c.want {
+			t.Fatalf("%s: IsULA(%s) = %v, want %v", c.name, c.ip, got, c.want)
+		}
+	}
+}
+
 // TestTargetFiltersFakeIPCandidates 对端 offer 的候选过滤在 Target() 统一
 // 生效——拨不中的假地址不再消耗打洞窗。
 func TestTargetFiltersFakeIPCandidates(t *testing.T) {
@@ -95,6 +120,35 @@ func TestTargetFiltersFakeIPCandidates(t *testing.T) {
 	}
 	if !strings.Contains(target.Addrs[0].String(), "192.168.1.50") {
 		t.Fatalf("保留的应是真实候选: %v", target.Addrs[0])
+	}
+}
+
+// TestTargetFiltersULAAndFakeIPCandidates Target() 双过滤：手机开 SR 后通告
+// 的候选混着 TUN 的 ULA（fd00:1234:ffff::10）与 fake-ip v4——都要滤掉，只留
+// 可路由候选（2026-12-10 真机：ULA 每拍白拨必败，浪费打洞窗预算）。
+func TestTargetFiltersULAAndFakeIPCandidates(t *testing.T) {
+	s := Signal{
+		Version: SignalVersion, Phase: PhaseOffer,
+		PeerID: "12D3KooWBuLoG8UUETuqfm1uzK1rXYkHYiZrRnU8Y1YpykY2qC69",
+		Addrs: []string{
+			"/ip4/10.17.243.9/udp/57134/quic-v1",            // 蜂窝 CGNAT 私网（不过滤，NAT 语义内）
+			"/ip6/fd00:1234:ffff::10/udp/57134/quic-v1",     // SR TUN ULA（滤）
+			"/ip4/198.18.0.7/udp/57134/quic-v1",             // fake-ip（滤）
+			"/ip6/2408:853c:4e20:32a3::1/udp/57134/quic-v1", // 蜂窝 GUA（留）
+		},
+	}
+	target, err := s.Target()
+	if err != nil {
+		t.Fatalf("target: %v", err)
+	}
+	if len(target.Addrs) != 2 {
+		t.Fatalf("应剩 2 条可路由候选，得 %d: %v", len(target.Addrs), target.Addrs)
+	}
+	for _, a := range target.Addrs {
+		text := a.String()
+		if strings.Contains(text, "fd00:") || strings.Contains(text, "198.18.") {
+			t.Fatalf("保留项混入不可路由地址: %s", text)
+		}
 	}
 }
 

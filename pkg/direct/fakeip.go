@@ -41,6 +41,20 @@ func HasProxyFakeIP(addrs []net.Addr) bool {
 	return false
 }
 
+// IsULA 判定是否 IPv6 唯一本地地址（fc00::/7，fc00–fdff）。代理客户端会
+// 给 TUN 配手工 ULA（2026-12-10 真机实测：SR 的 TUN 带 fd00:1234:ffff::10），
+// 这种地址不属于任何可路由网段——通告它、拨它都只会白耗一拍。与 fake-ip
+// 段并列的候选双侧过滤（ReachableAddrs / Target）。nil / v4 / v4 映射
+// 形态恒 false。
+func IsULA(ip net.IP) bool {
+	v6 := ip.To16()
+	if v6 == nil {
+		return false
+	}
+	// 首字节 0xFC–0xFD；v4 映射地址（::ffff:a.b.c.d）首字节为 0，天然不命中
+	return v6[0]&0xFE == 0xFC
+}
+
 // FilterFakeIPAddrs 过滤 multiaddr 候选里的 fake-ip 条目。返回保留的条目
 // 与丢弃数（调用方用于诊断日志）。解析不出 IP 的条目原样保留——过滤只针对
 // 确认的 fake-ip 地址，不做超范围清洗。

@@ -60,8 +60,9 @@ func ParseSignal(text string) (*Signal, error) {
 }
 
 // Target 把 Signal 转成拨号目标。对端候选里的 fake-ip 条目（198.18/15，
-// 代理 TUN 假地址）在此统一过滤——拨不中只会白耗打洞窗，两端共用本入口
-// 同时免疫。
+// 代理 TUN 假地址）与 ULA（fc00::/7，代理客户端给 TUN 配的手工 v6，如 SR
+// 的 fd00:1234:ffff::10——2026-12-10 真机实证每拍白拨必败）在此统一过滤
+// ——拨不中只会白耗打洞窗，两端共用本入口同时免疫。
 func (s *Signal) Target() (peer.AddrInfo, error) {
 	id, err := peer.Decode(s.PeerID)
 	if err != nil {
@@ -73,7 +74,7 @@ func (s *Signal) Target() (peer.AddrInfo, error) {
 		if err != nil {
 			continue
 		}
-		if ip, err := manet.ToIP(m); err == nil && IsProxyFakeIP(ip) {
+		if ip, err := manet.ToIP(m); err == nil && (IsProxyFakeIP(ip) || IsULA(ip)) {
 			continue
 		}
 		addrs = append(addrs, m)

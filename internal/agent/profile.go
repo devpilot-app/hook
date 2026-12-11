@@ -122,6 +122,9 @@ type Profile struct {
 	// hooks 配置写完后调用;失败按安装错误上报——allowlist 缺条目时
 	// Hermes 会静默跳过 hook,装了等于没装。
 	ExtraInstall func(exe string) error
+	// ExtraUninstall 是卸载期的配套清理(hermes 同意名单里自家命令的
+	// 条目):缺条目无害(只是遗留同意授权),但卸载就该删干净。
+	ExtraUninstall func() error
 	// FailClosed 为 true = 闸门条目带 "failClosed": true(grok 支持:
 	// hook 进程超时/崩溃/输出不可读时 agent 侧直接 deny,比 daemon
 	// 单侧 fail-closed 多一道本地保险)。仅支持的 agent 置位。
@@ -340,7 +343,8 @@ func Profiles() map[string]Profile {
 			// consent 门:每对 (event, command) 首次要 TTY 确认;allowlist 缺
 			// 条目时 Hermes 静默跳过 hook——装了等于没装。安装器随 hooks 配置
 			// 一起写精确条目(shell-hooks-allowlist.json,命令串全等匹配)。
-			ExtraInstall: writeHermesAllowlist,
+			ExtraInstall:   writeHermesAllowlist,
+			ExtraUninstall: removeHermesAllowlistEntries,
 		},
 		"pi": {
 			Wire:         wire.AgentPi,

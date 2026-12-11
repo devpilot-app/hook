@@ -601,3 +601,43 @@ func TestDetectInstalledAgents(t *testing.T) {
 		t.Fatalf("全无命中应返回空,实际 %v", got)
 	}
 }
+
+// TestUninstallHermesCleansAllowlist 卸载配套:hermes 同意名单里自家命令
+// 的条目随 hooks 配置一起摘,他人条目保留。
+func TestUninstallHermesCleansAllowlist(t *testing.T) {
+	home := inHome(t)
+	t.Setenv("HERMES_HOME", "")
+	if _, err := installAgentHooks("hermes", "/bin/devpilot-hook", config.ApprovalModePermissionRequest); err != nil {
+		t.Fatal(err)
+	}
+	allowPath := filepath.Join(home, ".hermes", "shell-hooks-allowlist.json")
+	original, err := os.ReadFile(allowPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 混入一条他人条目
+	var doc map[string]any
+	if err := json.Unmarshal(original, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["approvals"] = append(doc["approvals"].([]any),
+		map[string]any{"event": "pre_tool_call", "command": "/usr/local/bin/mine.sh"})
+	mixed, _ := json.MarshalIndent(doc, "", "  ")
+	if err := os.WriteFile(allowPath, mixed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := uninstallAgentHooks("hermes"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(allowPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "devpilot-hook") {
+		t.Fatalf("自家条目应被摘除:\n%s", data)
+	}
+	if !strings.Contains(string(data), "mine.sh") {
+		t.Fatalf("他人条目应保留:\n%s", data)
+	}
+}

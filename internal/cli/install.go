@@ -134,16 +134,24 @@ func uninstallAgentHooks(name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	switch {
-	case prof.HookFile.Format == agent.FormatYaml:
-		return mergeHermesConfig(path, prof, "", config.ApprovalModePermissionRequest, false)
-	case prof.HookFile.Format == agent.FormatNamed && prof.HookFile.Ownership == agent.OwnershipMerged:
-		return mergeNamedHooksFile(path, prof, "", config.ApprovalModePermissionRequest, false)
-	case prof.HookFile.Ownership == agent.OwnershipOwned:
-		return removeOwnedHooksFile(path, string(prof.Wire))
-	default:
-		return mergeHooksFile(path, prof, "", config.ApprovalModePermissionRequest, false)
+	changed, err := func() (bool, error) {
+		switch {
+		case prof.HookFile.Format == agent.FormatYaml:
+			return mergeHermesConfig(path, prof, "", config.ApprovalModePermissionRequest, false)
+		case prof.HookFile.Format == agent.FormatNamed && prof.HookFile.Ownership == agent.OwnershipMerged:
+			return mergeNamedHooksFile(path, prof, "", config.ApprovalModePermissionRequest, false)
+		case prof.HookFile.Ownership == agent.OwnershipOwned:
+			return removeOwnedHooksFile(path, string(prof.Wire))
+		default:
+			return mergeHooksFile(path, prof, "", config.ApprovalModePermissionRequest, false)
+		}
+	}()
+	if err == nil && prof.ExtraUninstall != nil {
+		if err := prof.ExtraUninstall(); err != nil {
+			return changed, err
+		}
 	}
+	return changed, err
 }
 
 // agentConfigPath 返回 Agent hooks 配置文件路径(doctor 用)。

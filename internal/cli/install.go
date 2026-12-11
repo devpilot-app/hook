@@ -61,9 +61,14 @@ func commandLine(exe, agentName string, gate bool) string {
 }
 
 // wantsGate 判断该 agent 在当前模式下是否是闸门:GateOnly(gemini/grok/
-// hermes/pi,无原生弹窗可回落)且处于 pre-tool-use 模式。
+// hermes/pi,无原生弹窗可回落)或显式声明 GateInPreToolUse(antigravity:
+// --dangerously-skip-permissions 下无原生弹窗,客户端失败路径必须
+// fail-closed),且处于 pre-tool-use 模式。
 func wantsGate(prof agent.Profile, mode config.ApprovalMode) bool {
-	return prof.GateOnly && mode == config.ApprovalModePreToolUse
+	if mode != config.ApprovalModePreToolUse {
+		return false
+	}
+	return prof.GateOnly || prof.GateInPreToolUse
 }
 
 // desiredHookEvents 返回某个 Agent 在当前模式下需要注册的事件。

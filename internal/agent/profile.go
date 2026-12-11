@@ -96,6 +96,12 @@ type Profile struct {
 	// 只出通知;pre-tool-use 模式必须以免确认参数启动(或天然无弹窗),
 	// 本 hook 是唯一闸门,失败必须 fail-closed。
 	GateOnly bool
+	// GateInPreToolUse 为 true = pre-tool-use 模式下安装命令带 --gate
+	// (客户端失败路径也 deny)。GateOnly 家族语义上恒真(wantsGate 里
+	// 并入);antigravity 需要显式置位——默认模式有原生弹窗兜底(空输出
+	// fail-open 是设计底线),但 pre-tool-use(--dangerously-skip-permissions)
+	// 下没有原生弹窗,客户端连不上 daemon 时静默退出 = 无闸执行。
+	GateInPreToolUse bool
 	// DropPRInPreToolUse 为 true = pre-tool-use 模式下安装器不注册
 	// PermissionRequest(通道换成 PreToolUse,双注册会一调用两张卡)。
 	// claude 为 true;codex 历史行为保留全集,不在此列。
@@ -274,8 +280,10 @@ func Profiles() map[string]Profile {
 			// 非闸门:agy 的 PreToolUse 支持 auto_approve(同步代答原生弹窗)。
 			// 默认模式超时 = 空输出 → agy 1.5.25 起 fail-open → 原生弹窗兜底,
 			// 正是全链路的兜底底线;用户以 --dangerously-skip-permissions 启动
-			// 时才需要闸门语义(适配器按 permission_mode/无弹窗形态处理)。
-			GateOnly: false,
+			// 时才需要闸门语义(适配器按 permission_mode/无弹窗形态处理),
+			// 安装命令带 --gate 保证客户端失败路径也 deny。
+			GateOnly:         false,
+			GateInPreToolUse: true,
 			HookFile: &HookFileSpec{
 				Path:        func() (string, error) { return homeFile(".gemini", filepath.Join("config", "hooks.json")) },
 				Format:      FormatNamed,

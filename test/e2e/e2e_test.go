@@ -79,8 +79,8 @@ func (h *harness) pollEvents(t *testing.T, timeout time.Duration, what string, m
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-		t.Fatalf("未等到 %s（窗口内 %d 条事件）\nrelay 日志:\n%s\ndaemon 日志:\n%s",
-			what, count, h.relayLog.String(), h.serveLog.String())
+	t.Fatalf("未等到 %s（窗口内 %d 条事件）\nrelay 日志:\n%s\ndaemon 日志:\n%s",
+		what, count, h.relayLog.String(), h.serveLog.String())
 	return wire.Envelope{}
 }
 
@@ -117,6 +117,9 @@ func TestApprovalRoundTrip(t *testing.T) {
 	})
 	t.Run("REST 决策(LA 锁屏按钮通道)", func(t *testing.T) {
 		h.runRESTDecision(t, "toolu_e2e_rest", wire.DecisionAllow, `"behavior":"allow"`)
+	})
+	t.Run("新 agent 全链路(antigravity/hermes/pi)", func(t *testing.T) {
+		h.runNewAgentRoundTrip(t)
 	})
 }
 
@@ -427,9 +430,15 @@ func (h *harness) startHook(t *testing.T, toolUseID string) (*exec.Cmd, *lockedB
 		"tool_input": {"command": "printf e2e-%s"},
 		"tool_use_id": %q
 	}`, toolUseID, toolUseID, toolUseID)
+	return h.startHookAgent(t, "claude", payload)
+}
 
-	// 注意：flag 包在遇到第一个位置参数后停止解析，--dir 必须放在 agent 之前。
-	cmd := exec.Command(h.hookBin, "hook", "--dir", h.hookDir, "claude")
+// startHookAgent 以指定 agent 身份起 hook 子进程(载荷按各家的原生形状;
+// ParseInputAs 在客户端归一化,网关白名单按规范名放行)。注意:flag 包在
+// 遇到第一个位置参数后停止解析,--dir 必须放在 agent 之前。
+func (h *harness) startHookAgent(t *testing.T, agentName, payload string) (*exec.Cmd, *lockedBuffer, *lockedBuffer) {
+	t.Helper()
+	cmd := exec.Command(h.hookBin, "hook", "--dir", h.hookDir, agentName)
 	cmd.Stdin = strings.NewReader(payload)
 	stdout, stderr := &lockedBuffer{}, &lockedBuffer{}
 	cmd.Stdout = stdout
@@ -438,6 +447,93 @@ func (h *harness) startHook(t *testing.T, toolUseID string) (*exec.Cmd, *lockedB
 		t.Fatalf("启动 hook 子进程失败: %v", err)
 	}
 	return cmd, stdout, stderr
+}
+
+// runNewAgentRoundTrip 三家新 agent(antigravity/hermes/pi)的全链路:
+// 各家原生载荷形状 → 客户端归一化 → 网关/relay → 假 App 决策 → 决策回注
+// 的输出形状(auto_approve / action block / decision deny)。
+// hermes 的 on_session_open 无 tool_use_id,独立走 SessionStart 只验证受理。
+func (h *harness) runNewAgentRoundTrip(t *testing.T) {
+	t.Helper()
+	cases := []struct {
+		name      string
+		agent     string
+		sessionID string
+		payload   string
+		decision  wire.DecisionKind
+		wantOut   string
+	}{
+		{
+			name:      "antigravity auto_approve 形状",
+			agent:     "antigravity",
+			sessionID: "ec33ebf9-0cba-4100-8142-c61503f6c587",
+			payload: fmt.Sprintf(`{
+				"toolCall": {"id": "toolu_e2e_agy", "name": "run_command", "args": {"CommandLine": "printf e2e-agy"}},
+				"hookEventName": "PreToolUse",
+				"cwd": "/Users/e2e/demo",
+				"conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587"
+			}`),
+			decision: wire.DecisionAllow,
+			wantOut:  `"decision":"auto_approve"`,
+		},
+		{
+			name:      "hermes action block 形状",
+			agent:     "hermes",
+			sessionID: "20260305_091523_e2e1a2b3",
+			payload: fmt.Sprintf(`{
+				"hook_event_name": "pre_tool_call",
+				"session_id": "20260305_091523_e2e1a2b3",
+				"cwd": "/Users/e2e/demo",
+				"tool_name": "terminal",
+				"tool_input": {"command": "printf e2e-hermes"},
+				"extra": {"tool_call_id": "toolu_e2e_hermes"}
+			}`),
+			decision: wire.DecisionDeny,
+			wantOut:  `"action":"block"`,
+		},
+		{
+			name:      "pi decision deny 形状",
+			agent:     "pi",
+			sessionID: "0192f0c4-0000-7000-8000-00000000e2e7",
+			payload: fmt.Sprintf(`{
+				"hook_event_name": "PreToolUse",
+				"session_id": "0192f0c4-0000-7000-8000-00000000e2e7",
+				"cwd": "/Users/e2e/demo",
+				"tool_name": "bash",
+				"tool_use_id": "toolu_e2e_pi",
+				"tool_input": {"command": "printf e2e-pi"}
+			}`),
+			decision: wire.DecisionDeny,
+			wantOut:  `"decision":"deny"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, stdout, stderr := h.startHookAgent(t, tc.agent, tc.payload)
+			wantSession := tc.sessionID
+			env := h.pollEvents(t, 20*time.Second, tc.agent+" 审批事件", func(env wire.Envelope) bool {
+				return env.Type == wire.EventApprovalRequired &&
+					env.ApprovalID != "" && env.SessionID == wantSession
+			})
+			if env.Agent != wire.Agent(tc.agent) {
+				t.Fatalf("agent 归属 = %s, want %s", env.Agent, tc.agent)
+			}
+			if status := h.restDecision(t, env.ApprovalID, tc.decision, h.appCredential); status != string(wire.AckAccepted) {
+				t.Fatalf("决策状态 = %s, 期望 accepted", status)
+			}
+			h.waitHookExit(t, cmd, 20*time.Second)
+			got := stdout.String()
+			if !strings.Contains(got, tc.wantOut) {
+				t.Fatalf("%s 输出缺少 %s, 实际: %s (stderr: %s)", tc.agent, tc.wantOut, got, stderr.String())
+			}
+			reason := wire.CloseReasonApproved
+			if tc.decision == wire.DecisionDeny {
+				reason = wire.CloseReasonDenied
+			}
+			h.waitClose(t, env.ApprovalID, reason)
+			h.waitQueueDrained(t)
+		})
+	}
 }
 
 // waitApproval 从 App 连接读取直到拿到本次审批事件。

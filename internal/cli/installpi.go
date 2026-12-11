@@ -237,14 +237,26 @@ export default function (pi) {
     } catch {}
   });
 
-  // 回合结束:event.message 是本轮最终回复文本。
+  // 回合结束:event.message 是本轮 Message 对象(1.0.106 实弹实证:含
+  // role/content/usage/stopReason,不是字符串)——摘 text 部件拼串喂
+  // last_assistant_message;字符串形态兼容(防上游改回)。
   pi.on("turn_end", async (event, ctx) => {
     try {
+      const m = (event && event.message) || null;
+      let text = "";
+      if (typeof m === "string") {
+        text = m;
+      } else if (m && Array.isArray(m.content)) {
+        text = m.content
+          .map((part) => (part && part.type === "text" && typeof part.text === "string" ? part.text : ""))
+          .filter(Boolean)
+          .join("\n");
+      }
       await callHook({
         hook_event_name: "Stop",
         session_id: ctx.sessionManager.getSessionId() || "",
         cwd: ctx.cwd || "",
-        last_assistant_message: (event && event.message) || "",
+        last_assistant_message: text,
       }, TELEMETRY_TIMEOUT_MS);
     } catch {}
   });

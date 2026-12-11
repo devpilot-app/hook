@@ -79,9 +79,13 @@ func (Adapter) Normalize(in agent.Input, daemonID string, now int64, mode config
 		env := agent.NewEnvelope(wire.AgentGrok, daemonID, in, wire.EventToolFinished, agent.WithTool(agent.BasePayload(in), in), now)
 		return &agent.Event{Envelope: env, HookEvent: in.HookEventName}, nil
 	case "Stop":
-		// Stop 载荷自带 lastAssistantMessage(官方文档);仅回合真正完成时
-		// 触发,session 拆除时的 companion Stop(reason=channel_closed)也会
-		// 到达,遥测重复由网关/收件箱去重兜住。
+		// Stop 载荷自带 lastAssistantMessage(官方文档);1.0.106 实弹实证:
+		// 回合完成与 session 拆除各发一次,拆除态的 Stop 带 reason=shutdown
+		// (或 channel_closed)且无回复文本——只认真正的回合完成(reason
+		// 为空兼容旧版 / end_turn),否则每会话退出都多一张空摘要完成卡。
+		if r := in.Reason; r != "" && r != "end_turn" {
+			return nil, nil
+		}
 		p := agent.BasePayload(in)
 		p.ReplySummary = wire.Truncate(in.LastAssistantMessage, agent.ReplySummaryRunes)
 		env := agent.NewEnvelope(wire.AgentGrok, daemonID, in, wire.EventTaskComplete, p, now)

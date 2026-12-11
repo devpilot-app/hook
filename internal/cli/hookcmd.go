@@ -170,9 +170,18 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 // adapterDeny 生成该 agent 闸门模式的拒绝输出:直接复用适配器的
 // RenderDecision,与网关的 deny 响应逐字一致(单一事实源,杜绝两处
-// JSON 形状漂移)。适配器缺失(未注册)时不输出。
+// JSON 形状漂移)。扩展形态(opencode/pi)不进 hooks 型表,单独补——
+// pi 的闸门形态(--gate)在 daemon 不可达时也要能产出 deny JSON(扩展
+// 收到后给出「Denied from phone」而不是兜底文案)。适配器缺失时不输出。
 func adapterDeny(agentName string, in agent.Input) ([]byte, error) {
-	adapter, ok := adapters.All()[wire.Agent(agentName)]
+	table := adapters.All()
+	if wire.Agent(agentName) == wire.AgentOpenCode {
+		table[wire.AgentOpenCode] = adapters.OpenCode()
+	}
+	if wire.Agent(agentName) == wire.AgentPi {
+		table[wire.AgentPi] = adapters.Pi()
+	}
+	adapter, ok := table[wire.Agent(agentName)]
 	if !ok {
 		return nil, fmt.Errorf("adapters: no adapter for %s", agentName)
 	}

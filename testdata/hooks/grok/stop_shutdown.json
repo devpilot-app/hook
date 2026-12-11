@@ -1,0 +1,10 @@
+{
+  "hookEventName": "stop",
+  "sessionId": "grk-9c2d41ab55e74f10",
+  "cwd": "/tmp/proj-x",
+  "workspaceRoot": "/tmp/proj-x",
+  "reason": "shutdown",
+  "stopHookActive": false,
+  "hook_event_name": "Stop",
+  "session_id": "grk-9c2d41ab55e74f10"
+}

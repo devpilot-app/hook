@@ -421,11 +421,13 @@ var geminiReadOnlyTools = []string{
 	"web_search", "google_web_search", "todo_read", "memory", "save_memory",
 }
 
-// grokReadOnlyTools 是 Grok Build 的只读工具名单(2026-12 官方 README
-// 的内置工具表;search_tool 只列工具不执行,按只读算)。
+// grokReadOnlyTools 是 Grok Build 的只读工具名单。1.0.106 二进制实证:
+// read_file(3 处带引号)/web_search/web_fetch 在,run_terminal_command 是
+// shell 工具(可变,不进名单);README 表里的 grep_search/list_dir/todo_read
+// 在二进制里查无实据——保留未知工具按可变处理的纪律(宁滥勿漏),宁可
+// 闸门模式多问一次,不漏放写类工具。
 var grokReadOnlyTools = []string{
-	"read_file", "grep_search", "list_dir", "search_tool", "web_search",
-	"web_fetch", "todo_read",
+	"read_file", "web_search", "web_fetch",
 }
 
 // agyReadOnlyTools 是 Antigravity CLI 的只读工具名单(官方 hooks 文档

@@ -158,6 +158,15 @@ func TestGrokNotificationAndCancel(t *testing.T) {
 	if ev, _ = k.Normalize(in, "dd_1", 1, config.ApprovalModePermissionRequest, false); ev != nil {
 		t.Fatalf("非 permission_prompt 通知应丢弃")
 	}
+	// 拆除态的 companion Stop(reason=shutdown,1.0.106 实弹实证):不发
+	// 完成卡,否则每会话退出多一张空摘要卡。
+	in = loadInputAs(t, "grok", "stop_shutdown.json")
+	if in.HookEventName != "Stop" || in.Reason != "shutdown" {
+		t.Fatalf("grok 拆除 Stop 载荷归一化失败: %+v", in)
+	}
+	if ev, _ = k.Normalize(in, "dd_1", 1, config.ApprovalModePermissionRequest, false); ev != nil {
+		t.Fatalf("拆除态 Stop 应丢弃: %+v", ev)
+	}
 	in = loadInputAs(t, "grok", "stop_cancelled.json")
 	if in.HookEventName != "SessionEnd" {
 		t.Fatalf("grok StopCancelled 应归一化为 SessionEnd: %q", in.HookEventName)

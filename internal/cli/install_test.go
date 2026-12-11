@@ -221,79 +221,10 @@ func TestInstallGeminiTimeoutMilliseconds(t *testing.T) {
 	}
 }
 
-// TestInstallQwenTimeoutLegacyMS qwen 的 timeout ≥1000 兼容读作毫秒:
-// 等待窗按毫秒写,避免 1860 被读成 1.86 秒。
-func TestInstallQwenTimeoutLegacyMS(t *testing.T) {
-	home := inHome(t)
-	if _, err := installAgentHooks("qwen", "/bin/devpilot-hook", config.ApprovalModePermissionRequest); err != nil {
-		t.Fatal(err)
-	}
-	hooks := readHooks(t, filepath.Join(home, ".qwen", "settings.json"))
-	want := (config.DefaultApprovalTimeoutSeconds + 60) * 1000
-	if got := nestedTimeout(t, firstOurEntry(t, hooks, "PermissionRequest", "qwen")); got != want {
-		t.Fatalf("qwen timeout = %d, want %d", got, want)
-	}
-}
-
-// TestInstallCursorFlatEntriesPreserveForeign cursor 形是扁平条目
-// ({command,timeout} 直接躺在数组),合并必须保留第三方条目。
-func TestInstallCursorFlatEntriesPreserveForeign(t *testing.T) {
-	home := inHome(t)
-	path := filepath.Join(home, ".cursor", "hooks.json")
-	original := `{
-  "version": 1,
-  "hooks": {
-    "stop": [
-      {"command": "/usr/local/bin/notify.sh", "timeout": 10}
-    ]
-  }
-}`
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := installAgentHooks("cursor", "/bin/devpilot-hook", config.ApprovalModePermissionRequest); err != nil {
-		t.Fatal(err)
-	}
-	data, _ := os.ReadFile(path)
-	if !strings.Contains(string(data), "notify.sh") {
-		t.Fatalf("第三方 stop 条目丢失:\n%s", data)
-	}
-	var root struct {
-		Version int                          `json:"version"`
-		Hooks   map[string][]json.RawMessage `json:"hooks"`
-	}
-	if err := json.Unmarshal(data, &root); err != nil {
-		t.Fatal(err)
-	}
-	if root.Version != 1 {
-		t.Fatalf("version = %d", root.Version)
-	}
-	if len(root.Hooks["stop"]) != 2 {
-		t.Fatalf("stop 条目数 = %d, want 2(第三方+自家)", len(root.Hooks["stop"]))
-	}
-	var flat struct {
-		Command string `json:"command"`
-		Timeout int    `json:"timeout"`
-	}
-	ours := root.Hooks["stop"][1]
-	if err := json.Unmarshal(ours, &flat); err != nil {
-		t.Fatalf("cursor 条目应为扁平形: %s", ours)
-	}
-	if !strings.Contains(flat.Command, "hook cursor") {
-		t.Fatalf("command = %q", flat.Command)
-	}
-	if flat.Timeout != config.DefaultApprovalTimeoutSeconds+60 {
-		t.Fatalf("timeout = %d, want %d 秒", flat.Timeout, config.DefaultApprovalTimeoutSeconds+60)
-	}
-}
-
-// TestInstallOwnedFileLifecycle grok/copilot 的 owned 文件:整文件写入、
-// 幂等、拒覆盖外人文件、卸载即删。
+// TestInstallOwnedFileLifecycle grok 的 owned 文件:整文件写入、幂等、
+// 拒覆盖外人文件、卸载即删。
 func TestInstallOwnedFileLifecycle(t *testing.T) {
-	for _, name := range []string{"grok", "copilot"} {
+	for _, name := range []string{"grok"} {
 		t.Run(name, func(t *testing.T) {
 			home := inHome(t)
 			changed, err := installAgentHooks(name, "/bin/devpilot-hook", config.ApprovalModePermissionRequest)
@@ -305,10 +236,8 @@ func TestInstallOwnedFileLifecycle(t *testing.T) {
 			}
 			var path string
 			switch name {
-			case "grok":
-				path = filepath.Join(home, ".grok", "hooks", "devpilot.json")
 			default:
-				path = filepath.Join(home, ".copilot", "hooks", "devpilot.json")
+				path = filepath.Join(home, ".grok", "hooks", "devpilot.json")
 			}
 			data, err := os.ReadFile(path)
 			if err != nil {
@@ -469,4 +398,206 @@ func nestedTimeout(t *testing.T, entry json.RawMessage) int {
 		t.Fatalf("嵌套形条目应有 1 条 hook: %s", entry)
 	}
 	return e.Hooks[0].Timeout
+}
+
+// TestInstallAntigravityNamedGroup antigravity 的 named-key 文件:自家组
+// 独占 namedGroupKey,其余组原样保留,卸载只删自家组;撞名的非自家组
+// 拒绝覆盖。
+func TestInstallAntigravityNamedGroup(t *testing.T) {
+	home := inHome(t)
+	path := filepath.Join(home, ".gemini", "config", "hooks.json")
+	original := `{
+  "my-linter": {
+    "PostToolUse": [
+      {"matcher": "run_command", "hooks": [{"type": "command", "command": "./lint.sh"}]}
+    ]
+  }
+}`
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := installAgentHooks("antigravity", "/bin/devpilot-hook", config.ApprovalModePermissionRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("首次安装应落盘")
+	}
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), "lint.sh") {
+		t.Fatalf("第三方组丢失:\n%s", data)
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	var group map[string][]json.RawMessage
+	if err := json.Unmarshal(root["devpilot"], &group); err != nil {
+		t.Fatalf("自家组缺失或形状不符:\n%s", data)
+	}
+	if len(group["PreToolUse"]) != 1 || len(group["SessionStart"]) != 1 {
+		t.Fatalf("自家组事件不符:\n%s", root["devpilot"])
+	}
+	// 幂等
+	changed, err = installAgentHooks("antigravity", "/bin/devpilot-hook", config.ApprovalModePermissionRequest)
+	if err != nil || changed {
+		t.Fatalf("二次安装应幂等: changed=%v err=%v", changed, err)
+	}
+	// 卸载只删自家组
+	if _, err := uninstallAgentHooks("antigravity"); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(path)
+	if strings.Contains(string(data), "devpilot-hook") || strings.Contains(string(data), `"devpilot"`) {
+		t.Fatalf("卸载后不应残留自家组:\n%s", data)
+	}
+	if !strings.Contains(string(data), "lint.sh") {
+		t.Fatalf("卸载不应碰第三方组:\n%s", data)
+	}
+	// 撞名的非自家组拒绝覆盖
+	if err := os.WriteFile(path, []byte(`{"devpilot": {"SessionStart": [{"type": "command", "command": "mine.sh"}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installAgentHooks("antigravity", "/bin/devpilot-hook", config.ApprovalModePermissionRequest); err == nil {
+		t.Fatal("非自家内容的 devpilot 组应拒绝覆盖")
+	}
+}
+
+// TestInstallHermesYamlAndAllowlist hermes:config.yaml 的 hooks 块合并
+// (保第三方条目)与 consent allowlist 精确条目一起落。
+func TestInstallHermesYamlAndAllowlist(t *testing.T) {
+	home := inHome(t)
+	path := filepath.Join(home, ".hermes", "config.yaml")
+	original := "# my hermes config\nmodel:\n  name: test\nhooks:\n  pre_tool_call:\n    - command: /usr/local/bin/audit.sh\n      timeout: 10\n"
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HERMES_HOME", "")
+	changed, err := installAgentHooks("hermes", "/bin/devpilot-hook", config.ApprovalModePreToolUse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("首次安装应落盘")
+	}
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), "audit.sh") {
+		t.Fatalf("第三方 pre_tool_call 条目丢失:\n%s", data)
+	}
+	if !strings.Contains(string(data), "hook --gate hermes") {
+		t.Fatalf("闸门安装应带 --gate 旗标:\n%s", data)
+	}
+	if !strings.Contains(string(data), "fail_closed: true") {
+		t.Fatalf("hermes 闸门条目应带 fail_closed:\n%s", data)
+	}
+	// timeout 被 300s 封顶
+	if !strings.Contains(string(data), "timeout: 300") {
+		t.Fatalf("hermes timeout 应封顶 300s:\n%s", data)
+	}
+	// allowlist 与 hooks 配置同落
+	allowPath := filepath.Join(home, ".hermes", "shell-hooks-allowlist.json")
+	allowData, err := os.ReadFile(allowPath)
+	if err != nil {
+		t.Fatalf("allowlist 缺失: %v", data)
+	}
+	var allow struct {
+		Approvals []struct {
+			Event   string `json:"event"`
+			Command string `json:"command"`
+		} `json:"approvals"`
+	}
+	if err := json.Unmarshal(allowData, &allow); err != nil {
+		t.Fatal(err)
+	}
+	hits := 0
+	for _, a := range allow.Approvals {
+		if strings.Contains(a.Command, "hook hermes") {
+			hits++
+		}
+	}
+	if hits == 0 {
+		t.Fatalf("allowlist 应含 hermes 命令条目:\n%s", allowData)
+	}
+	// 卸载:自家条目删除,第三方与注释所在配置整体不破
+	if _, err := uninstallAgentHooks("hermes"); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(path)
+	if strings.Contains(string(data), "devpilot-hook") {
+		t.Fatalf("卸载后不应残留自家条目:\n%s", data)
+	}
+	if !strings.Contains(string(data), "audit.sh") {
+		t.Fatalf("卸载不应碰第三方条目:\n%s", data)
+	}
+}
+
+// TestInstallPiExtensionLifecycle pi 扩展:安装/幂等/卸载;闸门旗标按
+// 模式烘焙进 EXE 命令。
+func TestInstallPiExtensionLifecycle(t *testing.T) {
+	home := inHome(t)
+	changed, err := installPiExtension("/bin/devpilot-hook", config.ApprovalModePreToolUse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("首次安装应落盘")
+	}
+	path := filepath.Join(home, ".pi", "agent", "extensions", "devpilot-hook.ts")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "hook --gate pi") {
+		t.Fatalf("闸门模式扩展应带 --gate 命令:\n%s", data)
+	}
+	changed, err = installPiExtension("/bin/devpilot-hook", config.ApprovalModePreToolUse)
+	if err != nil || changed {
+		t.Fatalf("二次安装应幂等: changed=%v err=%v", changed, err)
+	}
+	// 外人文件拒覆盖
+	if err := os.WriteFile(path, []byte("// mine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installPiExtension("/bin/devpilot-hook", config.ApprovalModePreToolUse); err == nil {
+		t.Fatal("非自家扩展应拒绝覆盖")
+	}
+	// 卸载
+	if err := os.WriteFile(path, []byte("// devpilot-hook managed extension\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changed, err = uninstallPiExtension()
+	if err != nil || !changed {
+		t.Fatalf("卸载应删自家文件: changed=%v err=%v", changed, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("卸载后文件应不存在")
+	}
+}
+
+// TestDetectInstalledAgents 自动探测:PATH 命中的 agent 进安装面,全无
+// 回落 claude,codex;--agent 显式列表不受探测影响。
+func TestDetectInstalledAgents(t *testing.T) {
+	dir := t.TempDir()
+	for _, bin := range []string{"gemini", "agy"} {
+		if err := os.WriteFile(filepath.Join(dir, bin), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	orig := detectInstalledAgents
+	t.Cleanup(func() { detectInstalledAgents = orig })
+	got := detectInstalledAgents()
+	if len(got) != 2 || got[0] != "gemini" || got[1] != "antigravity" {
+		t.Fatalf("探测结果 = %v, want [gemini antigravity](agy → antigravity)", got)
+	}
+	t.Setenv("PATH", dir+"/missing")
+	if got := detectInstalledAgents(); len(got) != 0 {
+		t.Fatalf("全无命中应返回空,实际 %v", got)
+	}
 }

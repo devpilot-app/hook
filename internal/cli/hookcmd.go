@@ -33,8 +33,22 @@ var tmuxProbeTimeout = 2 * time.Second
 // hookClientTimeout 由审批等待窗派生:+50s,且必须小于 install 写入的
 // hook timeout(+60s)——保证 daemon 的「无决策」空响应先于 Agent 侧
 // hook 超时到达,Claude Code 回落原生询问而不是报 hook 失败。
+// 档案硬上限(hermes 的 timeout 被 clamp 到 300s)在此联动:客户端等待窗
+// 取 min(全局等待窗, 档案上限)+50s,且仍 < install 写入的超时(+60s,
+// 上限被封顶时 300s 超时也满足 < 300+60)。
 func hookClientTimeout(cfg *config.Config) time.Duration {
 	return time.Duration(cfg.ApprovalTimeout+50) * time.Second
+}
+
+// hookClientTimeoutFor 按 agent 档案算等待窗:无上限档案走全局值。
+func hookClientTimeoutFor(cfg *config.Config, prof agent.Profile) time.Duration {
+	timeout := hookClientTimeout(cfg)
+	if cap := prof.TimeoutCapSeconds; cap > 0 {
+		if capped := time.Duration(cap+50) * time.Second; capped < timeout {
+			return capped
+		}
+	}
+	return timeout
 }
 
 func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -109,10 +123,11 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		base = strings.TrimRight(override, "/")
 	}
 	// 会话项目根由各 agent 档案的环境变量导出(CLAUDE_PROJECT_DIR /
-	// GEMINI_PROJECT_DIR / GEMINI_WORKSPACE_ROOT 等),整个会话不变;
-	// hook 输入里的 cwd 会跟随 agent 的 cd,标题与会话归属以前者为准。
+	// GROK_WORKSPACE_ROOT 等;antigravity/hermes/pi 不导出环境变量,为空
+	// 时网关回落 hook 输入的 cwd),整个会话不变;hook 输入里的 cwd 会跟随
+	// agent 的 cd,标题与会话归属以前者为准。
 	projectDir := profile.ProjectDir(os.Getenv)
-	ctx, cancel := context.WithTimeout(context.Background(), hookClientTimeout(cfg))
+	ctx, cancel := context.WithTimeout(context.Background(), hookClientTimeoutFor(cfg, profile))
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/hook/"+agentName, bytes.NewReader(body))
 	if err != nil {
@@ -402,11 +417,11 @@ func paneByProject(ctx context.Context, projectRoot, agentName, sessionID, trans
 	if len(sessionHits) > 1 {
 		return tmuxInfo{}
 	}
-	// 标题精锚:引擎后台化的会话(claude bg / codex agents·resume)argv 里没有
-	// session id,上面的精锚永不命中;pane 标题由 CLI 写成会话标题,两侧各有
-	// 自己的会话名来源——唯一相等(claude)/唯一包含(codex)即确定性归属。
-	// 只在多候选时才取会话名(单候选直接收敛,常规路径不付读盘成本);
-	// 无证据源的 agent 不读(claude/codex 之外没有可锚的名字)。
+	// 标题精锚:引擎后台化的会话(claude bg / codex agents·resume / grok -r
+	// / pi -r)argv 里没有 session id,上面的精锚永不命中;pane 标题由 CLI
+	// 写成会话标题,两侧各有自己的会话名来源——唯一相等(claude)/唯一
+	// 包含(codex/grok/pi)即确定性归属。只在多候选时才取会话名(单候选
+	// 直接收敛,常规路径不付读盘成本);无证据源的 agent 不读。
 	if len(agentHits) >= 2 {
 		switch {
 		case prof.Wire == wire.AgentClaude && strings.TrimSpace(transcriptPath) != "":
@@ -422,9 +437,104 @@ func paneByProject(ctx context.Context, projectRoot, agentName, sessionID, trans
 					return hit.info
 				}
 			}
+		case prof.Wire == wire.AgentGrok && strings.TrimSpace(sessionID) != "":
+			// grok:~/.grok/sessions/<编码cwd>/<id>/summary.json 的
+			// generated_title(官方 docs:sessions 目录按 URL 编码 cwd 组织,
+			// 目录名不可逆,按 session id glob);pane 标题含 session-name
+			// (title.items 默认含),子串匹配,同 codex。
+			if name := grokSessionTitle(sessionID); name != "" {
+				if hit, ok := paneByTitle(agentHits, []string{name}, true); ok {
+					return hit.info
+				}
+			}
+		case prof.Wire == wire.AgentPi && strings.TrimSpace(sessionID) != "":
+			// pi:会话 JSONL 里的 session_info 标题记录;pane 标题是
+			// 「π - <名> - <cwd basename>」组合串(官方 interactive-mode),
+			// 子串匹配,同 codex。标题记录的确切键名以真机抓样为准
+			// (TODO(device)),当前尽力而为,取不到走推断收敛。
+			if name := piSessionTitle(sessionID); name != "" {
+				if hit, ok := paneByTitle(agentHits, []string{name}, true); ok {
+					return hit.info
+				}
+			}
 		}
 	}
 	return convergePaneRows(agentHits)
+}
+
+// grokSessionTitle 按 session id 查 Grok 会话摘要里的标题。sessions 目录按
+// URL 编码 cwd 组织(<GROK_HOME|~/.grok>/sessions/<encoded>/<id>/summary.json),
+// 目录名不可逆 → 按 id glob;summary.generated_title 是官方索引字段。
+// 查不到/文件缺失返回空,不报错——标题只是归属证据之一,取不到就走原
+// 收敛路径。GROK_HOME 优先(官方环境变量)。
+func grokSessionTitle(sessionID string) string {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return ""
+	}
+	base := os.Getenv("GROK_HOME")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		base = filepath.Join(home, ".grok")
+	}
+	hits, _ := filepath.Glob(filepath.Join(base, "sessions", "*", sessionID, "summary.json"))
+	if len(hits) == 0 {
+		return ""
+	}
+	var s struct {
+		GeneratedTitle string `json:"generated_title"`
+	}
+	if data, err := os.ReadFile(hits[0]); err == nil && json.Unmarshal(data, &s) == nil {
+		return strings.TrimSpace(s.GeneratedTitle)
+	}
+	return ""
+}
+
+// piSessionTitle 按 session id 查 Pi 会话 JSONL 里的会话名。会话文件在
+// ~/.pi/agent/sessions/<编码cwd>/<时间戳>_<uuid>.jsonl(id 是文件名尾段),
+// 标题在行内 session_info 记录里(确切键名未文档化——TODO(device):按
+// 「session_info 行内第一个非空字符串字段」尽力而为,取不到返回空走
+// 原收敛)。文件可能很大,只读头部 1MB(标题写在会话开头)。
+func piSessionTitle(sessionID string) string {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	hits, _ := filepath.Glob(filepath.Join(home, ".pi", "agent", "sessions", "*", "*_"+sessionID+".jsonl"))
+	if len(hits) == 0 {
+		return ""
+	}
+	f, err := os.Open(hits[0])
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	buf := make([]byte, 1<<20)
+	n, _ := f.Read(buf)
+	for line := range strings.SplitSeq(string(buf[:n]), "\n") {
+		if !strings.Contains(line, `"session_info"`) {
+			continue
+		}
+		var rec struct {
+			Type  string `json:"type"`
+			Name  string `json:"name"`
+			Title string `json:"title"`
+		}
+		if json.Unmarshal([]byte(line), &rec) == nil && rec.Name != "" {
+			return strings.TrimSpace(rec.Name)
+		}
+		if json.Unmarshal([]byte(line), &rec) == nil && rec.Title != "" {
+			return strings.TrimSpace(rec.Title)
+		}
+	}
+	return ""
 }
 
 // paneByTitle 在已过 ps 终验的候选里按 pane 标题精锚:substring=false 为归一

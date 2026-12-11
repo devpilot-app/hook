@@ -1,0 +1,8 @@
+{
+  "hook_event_name": "PreToolUse",
+  "session_id": "0192f0c4-0000-7000-8000-000000000077",
+  "cwd": "/Users/eric/project",
+  "tool_name": "bash",
+  "tool_use_id": "tc_5f01ab",
+  "tool_input": {"command": "npm test", "timeout": 120000}
+}

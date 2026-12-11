@@ -71,6 +71,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	callsTTL := time.Duration(cfg.ApprovalTimeout)*time.Second + 10*time.Minute
 	adapters := adapterspkg.All()
 	adapters[wire.AgentOpenCode] = adapterspkg.OpenCode()
+	adapters[wire.AgentPi] = adapterspkg.Pi()
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
 
 	// brew 升级只换二进制、不重跑 install:hooks 文件里旧的超时(300s)会
@@ -290,30 +291,45 @@ func selfHealHooks(cfg *config.Config, stderr io.Writer) {
 	}
 	mode := config.ApprovalMode(cfg.ApprovalMode)
 	for _, name := range cfg.Agents {
-		if name == "opencode" {
-			// 插件按本机 opencode 版本选择目录/API；升级 opencode 后
-			// self-heal 会自动把插件迁到正确代际。
-			changed, variant, path, err := installOpenCodePlugin(exe)
+		switch name {
+		case "opencode", "pi":
+			// 扩展文件形态(无 hooks 配置文件):opencode 按本机版本选择
+			// 目录/API(升级 opencode 后自动迁代际);pi 固定单文件,内容
+			// 随安装模式(闸门旗标)变化,同样幂等重写。
+			var changed bool
+			var err error
+			var detail string
+			if name == "opencode" {
+				var variant openCodeVariant
+				var path string
+				changed, variant, path, err = installOpenCodePlugin(exe)
+				detail = fmt.Sprintf("%s -> %s", variant, path)
+			} else {
+				changed, err = installPiExtension(exe, mode)
+				if path, perr := piExtensionPath(); perr == nil {
+					detail = " -> " + path
+				}
+			}
 			switch {
 			case err != nil:
-				fmt.Fprintf(stderr, "warning: opencode plugin self-heal failed: %v\n", err)
+				fmt.Fprintf(stderr, "warning: %s extension self-heal failed: %v\n", name, err)
 			case changed:
-				fmt.Fprintf(stderr, "refreshed opencode plugin (%s) -> %s\n", variant, path)
+				fmt.Fprintf(stderr, "refreshed %s extension (%s)\n", name, detail)
 			}
-			continue
-		}
-		changed, err := installAgentHooks(name, exe, mode)
-		if err != nil {
-			fmt.Fprintf(stderr, "warning: hooks self-heal failed for %s: %v\n", name, err)
-			continue
-		}
-		if changed {
-			path, pathErr := agentConfigPath(name)
-			if pathErr != nil {
+		default:
+			changed, err := installAgentHooks(name, exe, mode)
+			if err != nil {
+				fmt.Fprintf(stderr, "warning: hooks self-heal failed for %s: %v\n", name, err)
 				continue
 			}
-			fmt.Fprintf(stderr, "refreshed %s hooks (timeout %ds) -> %s\n",
-				name, config.DefaultApprovalTimeoutSeconds+60, path)
+			if changed {
+				path, pathErr := agentConfigPath(name)
+				if pathErr != nil {
+					continue
+				}
+				fmt.Fprintf(stderr, "refreshed %s hooks (timeout %ds) -> %s\n",
+					name, config.DefaultApprovalTimeoutSeconds+60, path)
+			}
 		}
 	}
 }

@@ -16,15 +16,17 @@ import (
 type HookFormat string
 
 const (
-	// FormatNestedMatcher 是 Claude Code 形:{matcher, hooks:[{type,command,timeout}]}。
-	// claude / codex / qwen / gemini 同形;grok 同形但独占文件。
+	// FormatNestedMatcher 是 Claude Code 形:{hooks:{事件:[{matcher, hooks:[{type,command,timeout}]}]}}。
+	// claude / codex / gemini 同形;grok 同形但独占文件。
 	FormatNestedMatcher HookFormat = "nested"
-	// FormatFlat 是 Cursor 形:{version, hooks:{事件:[{command, timeout}]}}——
-	// 命令直接躺在事件数组里,没有 matcher/hooks 包装。
-	FormatFlat HookFormat = "flat"
-	// FormatCopilot 是 Copilot 形:{version, hooks:{事件:[{type,command,timeoutSec}]}}。
-	// unix 下命令写在 command 键;单行 JSON 输出是它的纪律。
-	FormatCopilot HookFormat = "copilot"
+	// FormatNamed 是 Antigravity CLI 形:{名字:{事件:[{matcher, hooks:[…]}]}}——
+	// 顶层键是 hook 组名而非 "hooks" 包裹;自家条目占一个固定组名,合并时
+	// 保留其余组,卸载删组。(Claude 形文件装进 agy 会被读成一个名叫
+	// "hooks" 的坏组——官方 1.4.3 更新日志明示,绝不能混用。)
+	FormatNamed HookFormat = "named"
+	// FormatYaml 是 Hermes 形:~/.hermes/config.yaml 里的 hooks: 块(事件键
+	// → 条目数组)。合并走 yaml.Node 保序保注释,见 cli/installyaml.go。
+	FormatYaml HookFormat = "yaml"
 )
 
 // FileOwnership 描述配置文件的归属。
@@ -41,15 +43,10 @@ const (
 type TimeoutUnit string
 
 const (
-	// TimeoutSeconds 按秒解释(claude / codex / cursor / grok)。
+	// TimeoutSeconds 按秒解释(claude / codex / grok / antigravity / hermes)。
 	TimeoutSeconds TimeoutUnit = "s"
 	// TimeoutMilliseconds 按毫秒解释(gemini 默认 60000)。
 	TimeoutMilliseconds TimeoutUnit = "ms"
-	// TimeoutLegacyMSOver1000 是 Qwen 规则:秒为准,值 ≥1000 兼容读作毫秒。
-	// 30 分钟等待窗必须写毫秒(1800000),否则 1860 会被读成 1.86 秒。
-	TimeoutLegacyMSOver1000 TimeoutUnit = "legacy-ms"
-	// TimeoutSecField 是 Copilot 的字段名差异:timeoutSec(默认 30)。
-	TimeoutSecField TimeoutUnit = "timeoutSec"
 )
 
 // HookFileSpec 描述一个 agent 的 hooks 配置落点。
@@ -79,36 +76,50 @@ type Profile struct {
 	// Wire 是线上协议的 agent 标识(= 目录名 = `hook <name>` 的 argv)。
 	Wire wire.Agent
 	// ProcessNames 是 tmux 深探测认得的 argv0 basename 候选(含 node shim
-	// 装法的裸名)。裸名过通用时(如 cursor/grok 共用的 agent)配合
-	// PathHints 消歧。
+	// 装法的裸名)。裸名过通用时配合 PathHints 消歧。
 	ProcessNames []string
-	// PathHints 是 argv 全文里的路径段提示(node 布局
-	// @google/gemini-cli/dist/index.js 的 basename 是 index.js,只能靠段)。
+	// PathHints 是 argv 全文里的路径段提示(node/python shim 布局里
+	// basename 是 index.js / main.py 的,只能靠段)。
 	PathHints []string
 	// EventAliases 把该 agent 原始 hook_event_name 归一化为六规范名
 	// (SessionStart/PreToolUse/PermissionRequest/PostToolUse/Stop/SessionEnd)。
 	// 适配器据此共用一套网关白名单(tmux 探测、节流、锚点)。
 	EventAliases map[string]string
-	// ProjectDirEnv 是会话项目根的环境变量候选,按优先级排列,取首个非空。
+	// ProjectDirEnv 是会话项目根的环境变量候选,按优先级排列,取首个非空;
+	// 空 = 该 CLI 不导出项目根环境变量,项目根回落 hook 输入的 cwd。
 	ProjectDirEnv []string
 	// ReadOnlyTools 是闸门模式不拦的只读工具(小写比较);不在表内的
 	// 工具一律视为会改状态——未知工具按可变处理,方向是宁滥勿漏。
+	// 空表 = 全拦(工具名未核实的 agent 先按最严走,实测后补名单)。
 	ReadOnlyTools []string
-	// GateOnly 为 true = 该 agent 的 hook 体系无法代答原生弹窗(Gemini /
-	// Grok):默认模式只出通知;pre-tool-use 模式必须以免确认参数启动,
+	// GateOnly 为 true = 该 agent 的 hook 体系无法代答原生弹窗:默认模式
+	// 只出通知;pre-tool-use 模式必须以免确认参数启动(或天然无弹窗),
 	// 本 hook 是唯一闸门,失败必须 fail-closed。
 	GateOnly bool
 	// DropPRInPreToolUse 为 true = pre-tool-use 模式下安装器不注册
 	// PermissionRequest(通道换成 PreToolUse,双注册会一调用两张卡)。
-	// claude / copilot 为 true;codex 历史行为保留全集,不在此列。
+	// claude 为 true;codex 历史行为保留全集,不在此列。
 	DropPRInPreToolUse bool
-	// HookFile 是配置落点(opencode 无此字段,走插件)。
+	// HookFile 是配置落点(opencode/pi 无此字段,走扩展文件)。
 	HookFile *HookFileSpec
 	// Events 是要注册的事件表(merged 文件的清理全集也由它派生)。
 	Events []EventSpec
 	// LaunchHint 是闸门模式的启动提示(doctor / install 输出用),空 =
-	// 无需提示。
+	// 无需提示(pi 天然无权限系统,不需要)。
 	LaunchHint string
+	// TimeoutCapSeconds 是该 agent hook 超时的硬上限(0 = 无上限)。
+	// hermes 的 timeout 字段被 clamp 到 300s:等待窗写 1860 会被掐到
+	// 300,客户端等待窗也必须按档案封顶(hookcmd),否则 daemon 的
+	// 「无决策」空响应永远追不上 agent 侧超时。
+	TimeoutCapSeconds int
+	// ExtraInstall 是安装期的一次性配套(hermes 的 consent allowlist):
+	// hooks 配置写完后调用;失败按安装错误上报——allowlist 缺条目时
+	// Hermes 会静默跳过 hook,装了等于没装。
+	ExtraInstall func(exe string) error
+	// FailClosed 为 true = 闸门条目带 "failClosed": true(grok 支持:
+	// hook 进程超时/崩溃/输出不可读时 agent 侧直接 deny,比 daemon
+	// 单侧 fail-closed 多一道本地保险)。仅支持的 agent 置位。
+	FailClosed bool
 }
 
 // homeFile 返回 $HOME 下的相对路径;HOME 缺失时报错。
@@ -120,8 +131,8 @@ func homeFile(dir, name string) (string, error) {
 	return filepath.Join(home, dir, name), nil
 }
 
-// Profiles 返回全部受支持 agent 的接入档案(不含 opencode——它是插件,
-// 没有 hooks 配置文件,由 cli 的 opencode 专用路径处理)。
+// Profiles 返回 hooks 型 agent 的接入档案(opencode / pi 是扩展文件形态,
+// 没有 hooks 配置文件,由 cli 的扩展安装路径处理)。
 func Profiles() map[string]Profile {
 	return map[string]Profile{
 		"claude": {
@@ -168,28 +179,6 @@ func Profiles() map[string]Profile {
 				{"Stop", ""},
 			},
 		},
-		"qwen": {
-			Wire:          wire.AgentQwen,
-			ProcessNames:  []string{"qwen"},
-			PathHints:     []string{"/@qwen-code/"},
-			EventAliases:  map[string]string{}, // 事件名与 Claude Code 同构
-			ProjectDirEnv: []string{"QWEN_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "GEMINI_PROJECT_DIR"},
-			ReadOnlyTools: geminiReadOnlyTools,
-			HookFile: &HookFileSpec{
-				Path:        func() (string, error) { return homeFile(".qwen", "settings.json") },
-				Format:      FormatNestedMatcher,
-				Ownership:   OwnershipMerged,
-				TimeoutUnit: TimeoutLegacyMSOver1000,
-			},
-			Events: []EventSpec{
-				{"SessionStart", "*"},
-				{"PreToolUse", "*"},
-				{"PermissionRequest", "*"},
-				{"PostToolUse", "*"},
-				{"Stop", ""},
-				{"SessionEnd", ""},
-			},
-		},
 		"gemini": {
 			Wire:         wire.AgentGemini,
 			ProcessNames: []string{"gemini"},
@@ -226,12 +215,13 @@ func Profiles() map[string]Profile {
 			ProcessNames: []string{"grok", "agent"},
 			PathHints:    []string{"/.grok/", "grok-build"},
 			EventAliases: map[string]string{
-				"pre_tool_use":  "PreToolUse",
-				"post_tool_use": "PostToolUse",
-				"stop":          "Stop",
-				"session_start": "SessionStart",
-				"session_end":   "SessionEnd",
-				"notification":  "PermissionRequest",
+				"pre_tool_use":   "PreToolUse",
+				"post_tool_use":  "PostToolUse",
+				"stop":           "Stop",
+				"session_start":  "SessionStart",
+				"session_end":    "SessionEnd",
+				"notification":   "PermissionRequest",
+				"stop_cancelled": "SessionEnd",
 				// Grok 亦接受 Claude 形别名,一并归一。
 				"PreToolUse":   "PreToolUse",
 				"PostToolUse":  "PostToolUse",
@@ -241,12 +231,14 @@ func Profiles() map[string]Profile {
 				"Notification": "PermissionRequest",
 			},
 			ProjectDirEnv: []string{"GROK_WORKSPACE_ROOT", "CLAUDE_PROJECT_DIR"},
-			ReadOnlyTools: geminiReadOnlyTools,
+			ReadOnlyTools: grokReadOnlyTools,
 			GateOnly:      true,
-			// Grok 的 PreToolUse allow 是空操作,原生弹窗不可代答;闸门模式
-			// 必须 --always-approve 启动。安装器独占 ~/.grok/hooks/devpilot.json,
-			// 与 Grok 自动读取的 ~/.claude/settings.json 互不干扰(运行期由
-			// GROK_* 环境变量识别并抑制 Claude 条目)。
+			// Grok 的 PreToolUse allow 不是代答(原生弹窗照走);闸门模式必须
+			// --always-approve 启动(该模式下 deny 规则与 PreToolUse hooks 仍
+			// 生效,官方文档明写)。安装器独占 ~/.grok/hooks/devpilot.json,与
+			// Grok 自动读取的 ~/.claude/settings.json 互不干扰(运行期由
+			// GROK_* 环境变量识别并抑制 Claude 条目)。failClosed=true:hook
+			// 超时/崩溃时 agent 侧直接 deny,yolo 下无闸执行的窗口再收一格。
 			LaunchHint: "grok --always-approve",
 			HookFile: &HookFileSpec{
 				Path:        func() (string, error) { return homeFile(".grok", filepath.Join("hooks", "devpilot.json")) },
@@ -259,63 +251,105 @@ func Profiles() map[string]Profile {
 				{"PreToolUse", ""},
 				{"PostToolUse", ""},
 				{"Stop", ""},
+				{"StopCancelled", ""},
 				{"SessionEnd", ""},
-				{"Notification", ""},
+				// matcher 按 notificationType 过滤:自家 hook 只在权限弹窗
+				// 真正等待时触发(idle_prompt/task_complete 不进我们的链路)。
+				{"Notification", "permission_prompt"},
 			},
+			FailClosed: true,
 		},
-		"cursor": {
-			Wire:         wire.AgentCursor,
-			ProcessNames: []string{"cursor-agent", "agent"},
-			PathHints:    []string{"/cursor-agent/", "/.cursor/"},
-			EventAliases: map[string]string{
-				"preToolUse":   "PreToolUse",
-				"postToolUse":  "PostToolUse",
-				"stop":         "Stop",
-				"sessionStart": "SessionStart",
-				"sessionEnd":   "SessionEnd",
-			},
-			ProjectDirEnv: []string{"CURSOR_PROJECT_DIR", "CLAUDE_PROJECT_DIR"},
-			ReadOnlyTools: cursorReadOnlyTools,
+		"antigravity": {
+			Wire:         wire.AgentAntigravity,
+			ProcessNames: []string{"agy", "antigravity"},
+			PathHints:    []string{"/antigravity-cli/", "/Caskroom/antigravity-cli/"},
+			// agy 的 6 个事件键本身就是 Pascal 规范名(SessionStart/PreToolUse/
+			// PostToolUse/Stop/PreInvocation/PostInvocation),无需别名。
+			EventAliases: map[string]string{},
+			// agy 不导出项目根环境变量(官方 hooks 文档:hook 进程 cwd 是
+			// 全局 hooks 时为 ~/.gemini/config,载荷里才有 cwd/workspacePaths),
+			// 项目根回落 hook 输入的 cwd。
+			ProjectDirEnv: nil,
+			ReadOnlyTools: agyReadOnlyTools,
+			// 非闸门:agy 的 PreToolUse 支持 auto_approve(同步代答原生弹窗)。
+			// 默认模式超时 = 空输出 → agy 1.5.25 起 fail-open → 原生弹窗兜底,
+			// 正是全链路的兜底底线;用户以 --dangerously-skip-permissions 启动
+			// 时才需要闸门语义(适配器按 permission_mode/无弹窗形态处理)。
+			GateOnly: false,
 			HookFile: &HookFileSpec{
-				Path:        func() (string, error) { return homeFile(".cursor", "hooks.json") },
-				Format:      FormatFlat,
+				Path:        func() (string, error) { return homeFile(".gemini", filepath.Join("config", "hooks.json")) },
+				Format:      FormatNamed,
 				Ownership:   OwnershipMerged,
 				TimeoutUnit: TimeoutSeconds,
 			},
 			Events: []EventSpec{
-				{"sessionStart", ""},
-				{"preToolUse", ""},
-				{"postToolUse", ""},
-				{"stop", ""},
-				{"sessionEnd", ""},
-			},
-		},
-		"copilot": {
-			Wire:          wire.AgentCopilot,
-			ProcessNames:  []string{"copilot"},
-			PathHints:     []string{"/@github/copilot/"},
-			EventAliases:  map[string]string{}, // PascalCase 注册 → snake_case 载荷,规范名直读
-			ProjectDirEnv: []string{"COPILOT_PROJECT_DIR", "CLAUDE_PROJECT_DIR"},
-			ReadOnlyTools: copilotReadOnlyTools,
-			// pre-tool-use 模式下 PreToolUse 是审批通道,PermissionRequest
-			// 不再注册(双注册 = 一调用两张卡)。
-			DropPRInPreToolUse: true,
-			HookFile: &HookFileSpec{
-				Path:        func() (string, error) { return homeFile(".copilot", filepath.Join("hooks", "devpilot.json")) },
-				Format:      FormatCopilot,
-				Ownership:   OwnershipOwned,
-				TimeoutUnit: TimeoutSecField,
-			},
-			// PascalCase 事件键 = VS Code 兼容载荷(snake_case 字段 +
-			// hook_event_name),camelCase 注册会换一套字段名,统一走前者。
-			Events: []EventSpec{
 				{"SessionStart", ""},
 				{"PreToolUse", ""},
-				{"PermissionRequest", ""},
 				{"PostToolUse", ""},
 				{"Stop", ""},
-				{"SessionEnd", ""},
 			},
+		},
+		"hermes": {
+			Wire:         wire.AgentHermes,
+			ProcessNames: []string{"hermes"},
+			PathHints:    []string{"/.hermes/", "hermes-agent"},
+			EventAliases: map[string]string{
+				"pre_tool_call":        "PreToolUse",
+				"post_tool_call":       "PostToolUse",
+				"on_session_open":      "SessionStart",
+				"on_session_start":     "SessionStart",
+				"on_session_end":       "SessionEnd",
+				"on_session_finalize":  "SessionEnd",
+				"post_llm_call":        "Stop",
+				"pre_approval_request": "PermissionRequest",
+			},
+			// hermes 不导出项目根环境变量(hook 进程继承 hermes 的 cwd),
+			// 项目根回落 hook 输入的 cwd。
+			ProjectDirEnv: nil,
+			// 工具名未核实(研报只确认有 terminal 类工具):先全拦(宁滥勿漏),
+			// Phase 4 真机抓样后补名单。
+			ReadOnlyTools: nil,
+			GateOnly:      true,
+			// Hermes 不能批准(approve=升级人工闸):闸门模式 --yolo 启动,
+			// hooks 照跑、block 仍生效,本 hook 是唯一闸门。
+			LaunchHint: "hermes --yolo",
+			// timeout 字段被 clamp 到 300s:等待窗/客户端窗都必须按此封顶。
+			TimeoutCapSeconds: 300,
+			HookFile: &HookFileSpec{
+				Path:        func() (string, error) { return homeFile(".hermes", "config.yaml") },
+				Format:      FormatYaml,
+				Ownership:   OwnershipMerged,
+				TimeoutUnit: TimeoutSeconds,
+			},
+			Events: []EventSpec{
+				{"on_session_open", ""},
+				{"pre_tool_call", ""},
+				{"post_tool_call", ""},
+				{"post_llm_call", ""},
+				{"on_session_end", ""},
+				{"pre_approval_request", ""},
+			},
+			// consent 门:每对 (event, command) 首次要 TTY 确认;allowlist 缺
+			// 条目时 Hermes 静默跳过 hook——装了等于没装。安装器随 hooks 配置
+			// 一起写精确条目(shell-hooks-allowlist.json,命令串全等匹配)。
+			ExtraInstall: writeHermesAllowlist,
+		},
+		"pi": {
+			Wire:         wire.AgentPi,
+			ProcessNames: []string{"pi"},
+			PathHints:    []string{"/@earendil-works/", "/pi-coding-agent/"},
+			// pi 的扩展发同构 JSON(hook_event_name 用规范名),无需别名。
+			EventAliases:  map[string]string{},
+			ProjectDirEnv: nil,
+			// 内置四工具 read/write/edit/bash(官方 docs);只读 = read。
+			ReadOnlyTools: []string{"read"},
+			// pi 天然无权限系统(官方定位「no sandbox by default」),没有
+			// 原生弹窗可代答也无从回落——扩展就是唯一闸门,语义同 GateOnly,
+			// 只是不需要启动旗标。
+			GateOnly:   true,
+			LaunchHint: "",
+			// 无 hooks 配置文件:全局扩展文件,由 cli 的扩展安装路径处理
+			// (与 opencode 同形态)。
 		},
 	}
 }
@@ -327,9 +361,16 @@ func Lookup(name string) (Profile, bool) {
 	return p, ok
 }
 
-// Names 返回全部受支持的名字(安装器/doctor 遍历用)。
+// HookAgents 返回 hooks 配置型档案的名字(安装器/doctor 遍历用)。
+// 扩展文件形态的 opencode/pi 不在此表,由各自安装路径处理。
+func HookAgents() []string {
+	return []string{"claude", "codex", "gemini", "grok", "antigravity", "hermes"}
+}
+
+// Names 返回全部受支持的名字(HookAgents + 两个扩展形态;安装器
+// --agent 白名单与 doctor 遍历用)。
 func Names() []string {
-	return []string{"claude", "codex", "opencode", "qwen", "gemini", "grok", "cursor", "copilot"}
+	return []string{"claude", "codex", "opencode", "gemini", "grok", "antigravity", "hermes", "pi"}
 }
 
 // CanonicalEvent 把原始 hook_event_name 归一化为六规范名;未知事件原样
@@ -343,7 +384,7 @@ func (p Profile) CanonicalEvent(raw string) string {
 
 // IsMutating 判断工具是否需要闸门:只读名单内的工具放行,名单外(含
 // 未知工具)一律按可变处理。比较不分大小写——各家工具名有 Bash/bash、
-// Read/read 两种拼写。
+// Read/read 两种拼写。空名单 = 全拦(宁滥勿漏)。
 func (p Profile) IsMutating(tool string) bool {
 	if tool == "" {
 		return true
@@ -366,26 +407,44 @@ func (p Profile) ProjectDir(getenv func(string) string) string {
 	return ""
 }
 
-// geminiReadOnlyTools 是 Gemini / Qwen / Grok 共用的只读工具名单
-// (三家同源于 Gemini CLI 的工具集;大小写不敏感比较在 IsMutating 前
-// 统一 ToLower——此处存小写)。
-var geminiReadOnlyTools = []string{
-	"read_file", "read_many_files", "glob_search", "search_file_content",
-	"ls", "list_directory", "grep_search", "web_fetch", "google_web_fetch",
-	"web_search", "google_web_search", "todo_read", "memory",
-}
-
+// claudeReadOnlyTools 是 Claude / Codex 共用的只读工具名单。
 var claudeReadOnlyTools = []string{
 	"read", "glob", "grep", "todowrite", "todoread", "notebookread",
 	"webfetch", "websearch", "listmcpresources", "readmcpresource",
 }
 
-var cursorReadOnlyTools = []string{
-	"read", "grep", "glob", "websearch", "webfetch", "list_dir",
-	"codebase_search", "search",
+// geminiReadOnlyTools 是 Gemini CLI 的只读工具名单(存小写,IsMutating
+// 统一大小写不敏感比较)。
+var geminiReadOnlyTools = []string{
+	"read_file", "read_many_files", "glob_search", "search_file_content",
+	"ls", "list_directory", "grep_search", "web_fetch", "google_web_fetch",
+	"web_search", "google_web_search", "todo_read", "memory", "save_memory",
 }
 
-var copilotReadOnlyTools = []string{
-	"read", "glob", "grep", "web-fetch", "webfetch", "search",
-	"list_mcp_resources", "think",
+// grokReadOnlyTools 是 Grok Build 的只读工具名单(2026-12 官方 README
+// 的内置工具表;search_tool 只列工具不执行,按只读算)。
+var grokReadOnlyTools = []string{
+	"read_file", "grep_search", "list_dir", "search_tool", "web_search",
+	"web_fetch", "todo_read",
+}
+
+// agyReadOnlyTools 是 Antigravity CLI 的只读工具名单(官方 hooks 文档
+// 的当前名 read_file;legacy 名 view_file 一并收录——headless 文档仍在
+// 用旧名,两代 CLI 都可能上报)。
+var agyReadOnlyTools = []string{
+	"read_file", "view_file",
+}
+
+// HookCommand 生成稳定的 hook 客户端命令串(`devpilot-hook hook [--gate] <agent>`)。
+// 与 cli 包的 commandLine 同构:路径含空格加引号;agent 包内自持一份是
+// 为了 ExtraInstall(hermes 同意名单)不反向依赖 cli(会成环)。cli 侧的
+// 扩展安装(pi)也经它取命令串,单一事实源。
+func (p Profile) HookCommand(exe string, gate bool) string {
+	if strings.ContainsAny(exe, " \t") {
+		exe = `"` + exe + `"`
+	}
+	if gate {
+		return exe + " hook --gate " + string(p.Wire)
+	}
+	return exe + " hook " + string(p.Wire)
 }

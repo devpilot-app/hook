@@ -1,0 +1,6 @@
+{
+  "hook_event_name": "post_llm_call",
+  "session_id": "20260305_091523_a1b2c3d4",
+  "cwd": "/Users/eric/project",
+  "extra": {"assistant_response": "Done — 2 tests fixed.", "turn_id": "t_1"}
+}

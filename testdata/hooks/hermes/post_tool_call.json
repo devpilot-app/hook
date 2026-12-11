@@ -1,0 +1,8 @@
+{
+  "hook_event_name": "post_tool_call",
+  "session_id": "20260305_091523_a1b2c3d4",
+  "cwd": "/Users/eric/project",
+  "tool_name": "terminal",
+  "tool_input": {"command": "npm test"},
+  "extra": {"tool_call_id": "tc_91ba77", "exit_code": 0}
+}

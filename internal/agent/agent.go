@@ -21,13 +21,13 @@ import (
 // 换行不压扁,App 端 markdown 渲染（栅栏/列表）才能出形。
 const ReplySummaryRunes = 2000
 
-// Input 是 Claude Code / Codex hook 的公共输入字段。
+// Input 是各 agent hook 的公共输入字段。
 //
 // 各家字段高度重合但拼写两态(snake_case / camelCase):这里把两态都收进
 // 来,ParseInputAs 做「缺谁补谁」的回落;agent 专属语义(Gemini 的
-// prompt_response / Notification.details、Cursor 的 conversation_id)由
-// 对应适配器自行取用。ProjectDir 不在 stdin JSON 里,由 CLI 经网关
-// header 转交。
+// prompt_response / Notification.details、Antigravity 的 conversationId /
+// toolCall 嵌套、Hermes 的 extra 包络)由对应适配器自行取用。
+// ProjectDir 不在 stdin JSON 里,由 CLI 经网关 header 转交。
 type Input struct {
 	SessionID       string `json:"session_id"`
 	SessionIDCamel  string `json:"sessionId"`
@@ -49,25 +49,41 @@ type Input struct {
 	ToolUseIDCamel       string          `json:"toolUseId"`
 	ToolResponse         json.RawMessage `json:"tool_response"`
 	ToolResponseCamel    json.RawMessage `json:"toolResponse"`
-	ToolArgs             json.RawMessage `json:"toolArgs"`
 	Prompt               string          `json:"prompt"`
 	LastAssistantMessage string          `json:"last_assistant_message"`
 	LastAssistantCamel   string          `json:"lastAssistantMessage"`
 	// PromptResponse 是 Gemini AfterAgent 的最终回复(prompt_response),
 	// 语义同 LastAssistantMessage,ParseInputAs 回落补齐。
 	PromptResponse string `json:"prompt_response"`
-	// ConversationID 是 Cursor 的会话键(全事件携带;session_id 只在
-	// sessionStart/End 出现),ParseInputAs 回落补齐。
-	ConversationID string `json:"conversation_id"`
-	// WorkspaceRoot 是 Grok 的工作区根,项目根回落用。
-	WorkspaceRoot  string `json:"workspaceRoot"`
-	Source         string `json:"source"`
-	Reason         string `json:"reason"`
-	StopHookActive bool   `json:"stop_hook_active"`
+	// ConversationID 是 Antigravity 的会话键(conversationId,camelCase);
+	// ParseInputAs 按 antigravity 档案回落补齐 SessionID。
+	ConversationID string `json:"conversationId"`
+	// ToolCall 是 Antigravity 的工具调用嵌套(toolCall.{id,name,args},载荷
+	// 无平铺 tool_name/tool_input);ParseInputAs 按档案摘平。
+	ToolCall struct {
+		ID   string          `json:"id"`
+		Name string          `json:"name"`
+		Args json.RawMessage `json:"args"`
+	} `json:"toolCall"`
+	// Extra 是 Hermes 的旁路包络(其余 kwargs 全塞这里):tool_call_id 在
+	// pre/post_tool_call,assistant_response 在 post_llm_call。ParseInputAs
+	// 按档案回落补齐 ToolUseID / LastAssistantMessage。
+	Extra struct {
+		ToolCallID        string `json:"tool_call_id"`
+		AssistantResponse string `json:"assistant_response"`
+	} `json:"extra"`
+	// PermissionMode 是该次调用的权限模式(grok: default/auto/plan/
+	// bypassPermissions;hermes 走 extra;适配器/调试日志用,不参与键控)。
+	PermissionMode      string `json:"permission_mode"`
+	PermissionModeCamel string `json:"permissionMode"`
+	WorkspaceRoot       string `json:"workspaceRoot"`
+	Source              string `json:"source"`
+	Reason              string `json:"reason"`
+	StopHookActive      bool   `json:"stop_hook_active"`
 	// Notification* 是「原生弹窗正在展示」类事件(Gemini Notification /
-	// Grok notification)的载荷:notification_type 区分 ToolPermission 与
-	// 其他;details 里 Gemini 带完整文件内容(edit),**只允许适配器摘
-	// 白名单子集**,原样透传是隐私红线。
+	// Grok Notification)的载荷:notification_type 区分权限弹窗与其他;
+	// details 里 Gemini 带完整文件内容(edit),**只允许适配器摘白名单
+	// 子集**,原样透传是隐私红线。
 	NotificationType  string          `json:"notification_type"`
 	NotificationCamel string          `json:"notificationType"`
 	Message           string          `json:"message"`
@@ -91,9 +107,6 @@ func ParseInputAs(name string, data []byte) (Input, error) {
 	if in.SessionID == "" {
 		in.SessionID = in.SessionIDCamel
 	}
-	if in.SessionID == "" && in.ConversationID != "" {
-		in.SessionID = in.ConversationID
-	}
 	if in.TranscriptPath == "" {
 		in.TranscriptPath = in.TranscriptCamel
 	}
@@ -105,10 +118,6 @@ func ParseInputAs(name string, data []byte) (Input, error) {
 	}
 	if len(in.ToolInput) == 0 {
 		in.ToolInput = in.ToolInputCamel
-	}
-	if len(in.ToolInput) == 0 {
-		// Copilot camelCase 载荷的工具入参键。
-		in.ToolInput = in.ToolArgs
 	}
 	if in.ToolUseID == "" {
 		in.ToolUseID = in.ToolUseIDCamel
@@ -123,8 +132,35 @@ func ParseInputAs(name string, data []byte) (Input, error) {
 	if in.LastAssistantMessage == "" {
 		in.LastAssistantMessage = in.PromptResponse
 	}
+	if in.PermissionMode == "" {
+		in.PermissionMode = in.PermissionModeCamel
+	}
 	if in.NotificationType == "" {
 		in.NotificationType = in.NotificationCamel
+	}
+	// 按 agent 档案摘专属键:Antigravity 的 conversationId / toolCall 嵌套、
+	// Hermes 的 extra 包络。只在对应档案生效,绝不跨家猜测。
+	switch wire.Agent(name) {
+	case wire.AgentAntigravity:
+		if in.SessionID == "" {
+			in.SessionID = in.ConversationID
+		}
+		if in.ToolName == "" {
+			in.ToolName = in.ToolCall.Name
+		}
+		if len(in.ToolInput) == 0 {
+			in.ToolInput = in.ToolCall.Args
+		}
+		if in.ToolUseID == "" {
+			in.ToolUseID = in.ToolCall.ID
+		}
+	case wire.AgentHermes:
+		if in.ToolUseID == "" {
+			in.ToolUseID = in.Extra.ToolCallID
+		}
+		if in.LastAssistantMessage == "" {
+			in.LastAssistantMessage = in.Extra.AssistantResponse
+		}
 	}
 	if in.SessionID == "" {
 		// 没有会话 ID 时用 transcript 路径派生稳定 ID,避免审批无法路由;

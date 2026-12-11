@@ -56,7 +56,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `devpilot-hook - local hook daemon for DevPilot
 
 usage:
-  devpilot-hook install    [--agent claude,codex,qwen,gemini,grok,cursor,copilot,opencode] [--approval-mode permission-request|pre-tool-use] [--dir PATH]
+  devpilot-hook install    [--agent claude,codex,opencode,gemini,grok,antigravity,hermes,pi] [--approval-mode permission-request|pre-tool-use] [--dir PATH]
+                           (--agent omitted: auto-detect installed agent CLIs)
   devpilot-hook uninstall  [--agent ...] [--purge] [--dir PATH]
   devpilot-hook pair       [--relay https://relay.example.com] [--no-qr] [--dir PATH]
   devpilot-hook unpair     [--dir PATH]
@@ -91,7 +92,7 @@ func homeFile(parts ...string) (string, error) {
 }
 
 // parseAgents 解析逗号分隔的 agent 列表。白名单 = agent 档案表
-// (agent.Names(),opencode 是插件形态也在此列)。
+// (agent.Names(),opencode/pi 是扩展形态也在此列)。
 func parseAgents(s string) ([]string, error) {
 	known := make(map[string]bool, 8)
 	for _, n := range agent.Names() {

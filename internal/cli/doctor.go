@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -88,10 +89,15 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// 逐档案检查全部 hooks 型 agent(未安装只 warn 不 fail——缺席不破坏
-	// 其余链路);闸门型 agent 追加启动参数提示。
+	// 其余链路);扩展形态(opencode/pi)走各自检查;闸门型 agent 追加启动
+	// 参数与信任/同意提示。
 	for _, name := range agent.Names() {
-		if name == "opencode" {
+		switch name {
+		case "opencode":
 			checks = append(checks, checkOpenCodePlugin())
+			continue
+		case "pi":
+			checks = append(checks, checkPiExtension())
 			continue
 		}
 		checks = append(checks, checkHooks(name))
@@ -103,6 +109,15 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 			if mode == config.ApprovalModePreToolUse {
 				checks = append(checks, checkResult{"gate." + name, "warn",
 					"gate mode needs `devpilot-hook hook " + name + " --gate` entries; launch the agent with `" + prof.LaunchHint + "`"})
+			}
+			// folder-trust(grok)/consent(hermes)缺位时 hooks 静默跳过:
+			// 装了等于没装,这句话必须说在用户断线之前。
+			if name == "grok" {
+				checks = append(checks, checkResult{"trust.grok", "warn",
+					"grok skips hooks in folders it does not trust — run `/hooks-trust` (or `grok --trust`) per project"})
+			}
+			if name == "hermes" {
+				checks = append(checks, checkHermesAllowlist())
 			}
 		}
 	}
@@ -280,4 +295,47 @@ func checkQueue(paths config.Paths) checkResult {
 		return checkResult{"queue", "ok", "empty (no events yet)"}
 	}
 	return checkResult{"queue", "ok", fmt.Sprintf("%d bytes", info.Size())}
+}
+
+// checkPiExtension 检查 Pi 全局扩展文件;未装只是 warn 不 fail——缺席
+// 不破坏其余链路。
+func checkPiExtension() checkResult {
+	path, err := piExtensionPath()
+	if err != nil {
+		return checkResult{"extension.pi", "warn", err.Error()}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return checkResult{"extension.pi", "warn", "not installed (" + path + ")"}
+	}
+	if !isManagedPiExtension(data) {
+		return checkResult{"extension.pi", "warn", "devpilot-hook extension not found at " + path}
+	}
+	return checkResult{"extension.pi", "ok", path}
+}
+
+// checkHermesAllowlist 检查 hermes 同意名单是否覆盖本次安装的命令串:
+// 缺条目 = hooks 被静默跳过。重跑一次 `devpilot-hook install --agent hermes`
+// 即可补齐。
+func checkHermesAllowlist() checkResult {
+	path, ok := agent.Lookup("hermes")
+	if !ok {
+		return checkResult{"consent.hermes", "warn", "profile missing"}
+	}
+	allowPath, err := agent.HermesAllowlistPath()
+	if err != nil {
+		return checkResult{"consent.hermes", "warn", err.Error()}
+	}
+	data, err := os.ReadFile(allowPath)
+	if err != nil {
+		return checkResult{"consent.hermes", "warn",
+			"consent allowlist missing (" + allowPath + "); rerun `devpilot-hook install --agent hermes`"}
+	}
+	command, _ := findStableExecutable()
+	want := path.HookCommand(command, false)
+	if !bytes.Contains(data, []byte(want)) {
+		return checkResult{"consent.hermes", "warn",
+			"allowlist has no entry for this command; rerun `devpilot-hook install --agent hermes`"}
+	}
+	return checkResult{"consent.hermes", "ok", allowPath}
 }

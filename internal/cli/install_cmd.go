@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"strings"
 
 	"github.com/devpilot-app/hook/internal/agent"
 	"github.com/devpilot-app/hook/internal/config"
@@ -17,6 +19,49 @@ var (
 	installService = service.Install
 	lingerHint     = service.LingerHint
 )
+
+// detectCandidates 是自动探测的候选路径表(PATH 之外;launchd/systemd
+// 拉起的进程与裸 zsh 环境 PATH 很窄)。键 = 二进制名(binaryName 的产出),
+// 值 = 候选可执行路径。官方安装器落 ~/.local/bin 的(cagy/hermes)与
+// Homebrew 默认前缀都收录。
+var detectCandidates = map[string][]string{}
+
+// binaryName 返回该 agent 的 CLI 二进制名(探测与展示用)。
+// antigravity 的二进制是 agy(cask 装法),其余与 agent 名一致。
+func binaryName(name string) string {
+	if name == "antigravity" {
+		return "agy"
+	}
+	return name
+}
+
+// detectInstalledAgents 探测本机已装的 CLI(PATH + 常见安装路径)。
+// install 不带 --agent 时以此为安装面——装了哪个接哪个,一个都没装
+// 回落 claude,codex(历史默认,README 的起步口径)。提成变量供测试替换。
+var detectInstalledAgents = func() []string {
+	var found []string
+	for _, name := range agent.Names() {
+		bin := binaryName(name)
+		if _, err := exec.LookPath(bin); err == nil {
+			found = append(found, name)
+			continue
+		}
+		hit := false
+		for _, p := range detectCandidates[bin] {
+			if p == "" {
+				continue
+			}
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				hit = true
+				break
+			}
+		}
+		if hit {
+			found = append(found, name)
+		}
+	}
+	return found
+}
 
 // autoRegisterService 尽力注册开机自启（launchd agent / systemd user
 // unit）。App 配对卡片只教用户跑三条命令，`service install` 单独一步
@@ -54,15 +99,29 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	var dir, agentsFlag, modeFlag string
 	pathsFlag(fs, &dir)
-	fs.StringVar(&agentsFlag, "agent", "claude,codex", "agents to install (comma-separated: claude, codex, opencode)")
+	// --agent 缺省 = 探测本机已装 CLI(装了哪个接哪个);全没装回落
+	// claude,codex。显式列表仍完全支持。
+	fs.StringVar(&agentsFlag, "agent", "", "agents to install (comma-separated: claude, codex, opencode, gemini, grok, antigravity, hermes, pi; default: auto-detect installed CLIs)")
 	fs.StringVar(&modeFlag, "approval-mode", string(config.ApprovalModePermissionRequest), "approval mode: permission-request or pre-tool-use")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	agents, err := parseAgents(agentsFlag)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 2
+	var agents []string
+	if agentsFlag != "" {
+		list, err := parseAgents(agentsFlag)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		agents = list
+	} else {
+		agents = detectInstalledAgents()
+		if len(agents) == 0 {
+			agents = []string{"claude", "codex"}
+			fmt.Fprintln(stderr, "note: no supported agent CLI detected; installing hooks for claude, codex (use --agent to override)")
+		} else {
+			fmt.Fprintf(stdout, "detected agents: %s\n", strings.Join(agents, ", "))
+		}
 	}
 	mode := config.ApprovalMode(modeFlag)
 	if !mode.Valid() {
@@ -99,20 +158,36 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 	}
 
 	for _, name := range agents {
-		if name == "opencode" {
-			// OpenCode 无 hooks 配置文件，安装的是全局插件文件；目录与
-			// API 形态按本机 opencode 版本选择（0.x 与 2.x 不兼容）。
-			changed, variant, path, err := installOpenCodePlugin(exe)
+		if name == "opencode" || name == "pi" {
+			// 扩展文件形态(无 hooks 配置文件):opencode 按本机版本选择
+			// 目录与 API 形态(0.x 与 2.x 不兼容);pi 固定单文件。
+			var changed bool
+			var detail string
+			var err error
+			if name == "opencode" {
+				var variant openCodeVariant
+				var path string
+				changed, variant, path, err = installOpenCodePlugin(exe)
+				if err == nil {
+					detail = fmt.Sprintf("%s%s -> %s", variant, openCodeVariantNote(variant), path)
+				}
+			} else {
+				var path string
+				changed, err = installPiExtension(exe, mode)
+				if err == nil {
+					path, _ = piExtensionPath()
+					detail = "extension -> " + path
+				}
+			}
 			if err != nil {
-				fmt.Fprintf(stderr, "failed to install %s plugin: %v\n", name, err)
+				fmt.Fprintf(stderr, "failed to install %s extension: %v\n", name, err)
 				return 1
 			}
-			note := openCodeVariantNote(variant)
 			switch {
 			case changed:
-				fmt.Fprintf(stdout, "installed %s plugin (%s%s) -> %s\n", name, variant, note, path)
+				fmt.Fprintf(stdout, "installed %s %s\n", name, detail)
 			default:
-				fmt.Fprintf(stdout, "%s plugin already up to date (%s%s) -> %s\n", name, variant, note, path)
+				fmt.Fprintf(stdout, "%s extension already up to date %s\n", name, detail)
 			}
 			continue
 		}
@@ -132,10 +207,17 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 		default:
 			fmt.Fprintf(stdout, "%s hooks already up to date -> %s\n", name, path)
 		}
-		// 闸门型 agent(Gemini/Grok)的 pre-tool-use 模式要求以免确认参数
-		// 启动,安装时把这句话说清楚——不说,用户会以为拦截没生效。
-		if prof, ok := agent.Lookup(name); ok && wantsGate(prof, mode) && prof.LaunchHint != "" {
-			fmt.Fprintf(stdout, "gate mode: launch %s with `%s` so DevPilot is the only gate\n", name, prof.LaunchHint)
+		// 闸门型 agent(gemini/grok/hermes)的 pre-tool-use 模式要求以免确认
+		// 参数启动,安装时把这句话说清楚——不说,用户会以为拦截没生效。
+		// folder-trust 型(grok)补一句信任提示:未信任目录自家 hooks 静默
+		// 跳过,不说用户只会看到「手机没反应」。
+		if prof, ok := agent.Lookup(name); ok {
+			if wantsGate(prof, mode) && prof.LaunchHint != "" {
+				fmt.Fprintf(stdout, "gate mode: launch %s with `%s` so DevPilot is the only gate\n", name, prof.LaunchHint)
+			}
+			if name == "grok" {
+				fmt.Fprintf(stdout, "grok folder trust: run `/hooks-trust` (or launch with `--trust`) in each project folder, or its hooks are silently skipped\n")
+			}
 		}
 	}
 
@@ -156,30 +238,60 @@ func runUninstall(args []string, stdout, stderr io.Writer) int {
 	var dir, agentsFlag string
 	var purge bool
 	pathsFlag(fs, &dir)
-	fs.StringVar(&agentsFlag, "agent", "claude,codex,opencode", "agents to uninstall (comma-separated)")
+	// --agent 缺省 = config 里记录的安装面(即上次 install 装过的);
+	// config 缺失回落 claude,codex,opencode。
+	fs.StringVar(&agentsFlag, "agent", "", "agents to uninstall (comma-separated; default: the recorded agent set)")
 	fs.BoolVar(&purge, "purge", false, "also remove the state directory (credentials, queue, token)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	agents, err := parseAgents(agentsFlag)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 2
+	var agents []string
+	if agentsFlag != "" {
+		list, err := parseAgents(agentsFlag)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		agents = list
+	} else {
+		paths, err := resolvePaths(dir)
+		if err == nil {
+			if cfg, err := config.Load(paths); err == nil && len(cfg.Agents) > 0 {
+				agents = cfg.Agents
+			}
+		}
+		if len(agents) == 0 {
+			agents = []string{"claude", "codex", "opencode"}
+		}
 	}
 
 	for _, name := range agents {
-		if name == "opencode" {
-			changed, removed, err := uninstallOpenCodePlugin()
-			if err != nil {
-				fmt.Fprintf(stderr, "failed to uninstall %s plugin: %v\n", name, err)
-				return 1
-			}
-			if changed {
-				for _, p := range removed {
-					fmt.Fprintf(stdout, "removed %s plugin from %s\n", name, p)
+		if name == "opencode" || name == "pi" {
+			if name == "opencode" {
+				changed, removed, err := uninstallOpenCodePlugin()
+				if err != nil {
+					fmt.Fprintf(stderr, "failed to uninstall %s extension: %v\n", name, err)
+					return 1
+				}
+				if changed {
+					for _, p := range removed {
+						fmt.Fprintf(stdout, "removed %s extension from %s\n", name, p)
+					}
+				} else {
+					fmt.Fprintf(stdout, "no devpilot-hook extension found for %s\n", name)
 				}
 			} else {
-				fmt.Fprintf(stdout, "no devpilot-hook plugin found for %s\n", name)
+				changed, err := uninstallPiExtension()
+				if err != nil {
+					fmt.Fprintf(stderr, "failed to uninstall %s extension: %v\n", name, err)
+					return 1
+				}
+				if changed {
+					path, _ := piExtensionPath()
+					fmt.Fprintf(stdout, "removed %s extension from %s\n", name, path)
+				} else {
+					fmt.Fprintf(stdout, "no devpilot-hook extension found for %s\n", name)
+				}
 			}
 			continue
 		}

@@ -16,10 +16,15 @@ import (
 // hookMarker 用于识别我们写入的 hook 条目，卸载时只删自己的。
 const hookMarker = "devpilot-hook hook"
 
+// namedGroupKey 是 Antigravity named-key 文件里自家 hook 组的组名:顶层键
+// 即组名(非 "hooks" 包裹形),合并保留其余组,卸载删组。
+const namedGroupKey = "devpilot"
+
 type hookCommand struct {
-	Type    string `json:"type"`
-	Command string `json:"command"`
-	Timeout int    `json:"timeout,omitempty"`
+	Type       string `json:"type,omitempty"`
+	Command    string `json:"command"`
+	Timeout    int    `json:"timeout,omitempty"`
+	FailClosed bool   `json:"failClosed,omitempty"`
 }
 
 type hookMatcher struct {
@@ -27,28 +32,16 @@ type hookMatcher struct {
 	Hooks   []hookCommand `json:"hooks"`
 }
 
-// flatCommand 是 Cursor 形的事件条目:命令直接躺在数组里,没有
-// matcher/hooks 包装;timeout 单位秒。
-type flatCommand struct {
-	Command string `json:"command"`
-	Timeout int    `json:"timeout,omitempty"`
-}
-
-// copilotCommand 是 Copilot 形的事件条目:type + command(unix)+
-// timeoutSec(默认 30,必须显式调大);输出 JSON 单行是它的纪律。
-type copilotCommand struct {
-	Type       string `json:"type"`
-	Command    string `json:"command"`
-	TimeoutSec int    `json:"timeoutSec,omitempty"`
-}
-
-// hookTimeout 按档案的超时单位换算等待窗(秒):gemini 是毫秒、qwen 的
-// 值 ≥1000 会被兼容读作毫秒——两者都必须写毫秒,否则 1860 会被读成
-// 1.86 秒,30 分钟等待窗当场失效。
+// hookTimeout 按档案的超时单位换算等待窗(秒),并按档案硬上限封顶:
+// gemini 是毫秒(×1000);hermes 的 timeout 字段被 clamp 到 300s,写更长
+// 没有意义,客户端等待窗按同一档案上限联动(hookcmd)。
 func hookTimeout(prof agent.Profile) int {
 	seconds := config.DefaultApprovalTimeoutSeconds + 60
+	if cap := prof.TimeoutCapSeconds; cap > 0 && seconds > cap {
+		seconds = cap
+	}
 	switch prof.HookFile.TimeoutUnit {
-	case agent.TimeoutMilliseconds, agent.TimeoutLegacyMSOver1000:
+	case agent.TimeoutMilliseconds:
 		return seconds * 1000
 	default:
 		return seconds
@@ -67,17 +60,17 @@ func commandLine(exe, agentName string, gate bool) string {
 	return exe + " hook " + agentName
 }
 
-// wantsGate 判断该 agent 在当前模式下是否是闸门:GateOnly(Gemini/Grok,
-// 无原生弹窗可回落)且处于 pre-tool-use 模式。
+// wantsGate 判断该 agent 在当前模式下是否是闸门:GateOnly(gemini/grok/
+// hermes/pi,无原生弹窗可回落)且处于 pre-tool-use 模式。
 func wantsGate(prof agent.Profile, mode config.ApprovalMode) bool {
 	return prof.GateOnly && mode == config.ApprovalModePreToolUse
 }
 
 // desiredHookEvents 返回某个 Agent 在当前模式下需要注册的事件。
 //
-// claude / copilot 在 pre-tool-use 模式下丢弃 PermissionRequest(通道
-// 换成 PreToolUse,双注册会一调用两张卡);其余 agent 的通道不受模式
-// 影响,事件表保持全集。
+// claude 在 pre-tool-use 模式下丢弃 PermissionRequest(通道换成
+// PreToolUse,双注册会一调用两张卡);其余 agent 的通道不受模式影响,
+// 事件表保持全集。
 func desiredHookEvents(prof agent.Profile, mode config.ApprovalMode) []agent.EventSpec {
 	out := make([]agent.EventSpec, 0, len(prof.Events))
 	for _, ev := range prof.Events {
@@ -90,6 +83,8 @@ func desiredHookEvents(prof agent.Profile, mode config.ApprovalMode) []agent.Eve
 }
 
 // installAgentHooks 把 devpilot-hook 条目装进 Agent 的 hooks 配置。
+// 渲染与合并按档案格式分派:nested(Claude 形,合并)、named(agy 形,
+// 合并)、yaml(hermes,合并);owned 文件整文件接管。
 func installAgentHooks(name, exe string, mode config.ApprovalMode) (bool, error) {
 	prof, ok := agent.Lookup(name)
 	if !ok || prof.HookFile == nil {
@@ -99,10 +94,29 @@ func installAgentHooks(name, exe string, mode config.ApprovalMode) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	if prof.HookFile.Ownership == agent.OwnershipOwned {
-		return writeOwnedHooksFile(path, prof, exe, mode)
+	var changed bool
+	switch {
+	case prof.HookFile.Format == agent.FormatYaml:
+		changed, err = mergeHermesConfig(path, prof, exe, mode, true)
+	case prof.HookFile.Format == agent.FormatNamed && prof.HookFile.Ownership == agent.OwnershipMerged:
+		changed, err = mergeNamedHooksFile(path, prof, exe, mode, true)
+	case prof.HookFile.Ownership == agent.OwnershipOwned:
+		changed, err = writeOwnedHooksFile(path, prof, exe, mode)
+	default:
+		changed, err = mergeHooksFile(path, prof, exe, mode, true)
 	}
-	return mergeHooksFile(path, prof, exe, mode, true)
+	if err != nil {
+		return false, err
+	}
+	// 安装期一次性配套(hermes 的 consent allowlist):hooks 配置写完后
+	// 调用;失败按安装错误上报——allowlist 缺条目时 Hermes 会静默跳过
+	// hook,装了等于没装。
+	if prof.ExtraInstall != nil {
+		if err := prof.ExtraInstall(exe); err != nil {
+			return changed, err
+		}
+	}
+	return changed, nil
 }
 
 // uninstallAgentHooks 只删除自家条目;owned 文件整文件删除。
@@ -115,10 +129,16 @@ func uninstallAgentHooks(name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if prof.HookFile.Ownership == agent.OwnershipOwned {
+	switch {
+	case prof.HookFile.Format == agent.FormatYaml:
+		return mergeHermesConfig(path, prof, "", config.ApprovalModePermissionRequest, false)
+	case prof.HookFile.Format == agent.FormatNamed && prof.HookFile.Ownership == agent.OwnershipMerged:
+		return mergeNamedHooksFile(path, prof, "", config.ApprovalModePermissionRequest, false)
+	case prof.HookFile.Ownership == agent.OwnershipOwned:
 		return removeOwnedHooksFile(path, string(prof.Wire))
+	default:
+		return mergeHooksFile(path, prof, "", config.ApprovalModePermissionRequest, false)
 	}
-	return mergeHooksFile(path, prof, "", "", false)
 }
 
 // agentConfigPath 返回 Agent hooks 配置文件路径(doctor 用)。
@@ -130,31 +150,22 @@ func agentConfigPath(agentName string) (string, error) {
 	return prof.HookFile.Path()
 }
 
-// writeOwnedHooksFile 整文件写入自家的 hooks 配置(grok / copilot):
+// writeOwnedHooksFile 整文件写入自家的 hooks 配置(grok):
 // 内容一致时不落盘(幂等);目标已存在且不含自家 marker 时拒绝覆盖
 // (绝不吞掉别人的文件)。卸载见 removeOwnedHooksFile。
 func writeOwnedHooksFile(path string, prof agent.Profile, exe string, mode config.ApprovalMode) (bool, error) {
-	root := map[string]json.RawMessage{}
-	if prof.HookFile.Format == agent.FormatCopilot {
-		root["version"] = json.RawMessage("1")
-	}
 	timeout := hookTimeout(prof)
 	gate := wantsGate(prof, mode)
 	hooks := map[string][]json.RawMessage{}
 	for _, ev := range desiredHookEvents(prof, mode) {
-		var entry any
-		switch prof.HookFile.Format {
-		case agent.FormatCopilot:
-			entry = copilotCommand{Type: "command", Command: commandLine(exe, string(prof.Wire), gate), TimeoutSec: timeout}
-		default:
-			entry = hookMatcher{
-				Matcher: ev.Matcher,
-				Hooks: []hookCommand{{
-					Type:    "command",
-					Command: commandLine(exe, string(prof.Wire), gate),
-					Timeout: timeout,
-				}},
-			}
+		entry := hookMatcher{
+			Matcher: ev.Matcher,
+			Hooks: []hookCommand{{
+				Type:       "command",
+				Command:    commandLine(exe, string(prof.Wire), gate),
+				Timeout:    timeout,
+				FailClosed: gate && prof.FailClosed,
+			}},
 		}
 		data, err := json.Marshal(entry)
 		if err != nil {
@@ -162,17 +173,11 @@ func writeOwnedHooksFile(path string, prof agent.Profile, exe string, mode confi
 		}
 		hooks[ev.Event] = []json.RawMessage{data}
 	}
-	data, err := json.Marshal(map[string]any{"hooks": hooks})
+	data, err := json.MarshalIndent(map[string]any{"hooks": hooks}, "", "  ")
 	if err != nil {
 		return false, err
 	}
-	// 根对象序列化(version + hooks 有序稳定?Go map 序列化按键排序,
-	// version < hooks 字典序——version 在前,形态稳定)。
-	rootData, err := json.MarshalIndent(mergeRawMaps(root, data), "", "  ")
-	if err != nil {
-		return false, err
-	}
-	rootData = append(rootData, '\n')
+	rootData := append(data, '\n')
 
 	original, err := os.ReadFile(path)
 	exists := err == nil
@@ -194,16 +199,6 @@ func writeOwnedHooksFile(path string, prof agent.Profile, exe string, mode confi
 		return false, err
 	}
 	return true, nil
-}
-
-// mergeRawMaps 把 hooks JSON 并进根对象的原始键(owned 文件的 version)。
-func mergeRawMaps(root map[string]json.RawMessage, hooksJSON []byte) map[string]json.RawMessage {
-	out := make(map[string]json.RawMessage, len(root)+1)
-	for k, v := range root {
-		out[k] = v
-	}
-	out["hooks"] = hooksJSON
-	return out
 }
 
 // removeOwnedHooksFile 删除自家 owned 文件:含自家 marker 才删,外人文件
@@ -249,12 +244,106 @@ func containsAnyMarker(content []byte, agentName string) bool {
 	return false
 }
 
-// mergeHooksFile 把 devpilot-hook 条目合并进 Agent 的 hooks 配置文件。
+// mergeNamedHooksFile 把 devpilot 组合并进 Antigravity 的 named-key hooks
+// 文件(顶层键 = hook 组名,非 Claude 的 "hooks" 包裹形)。
+//
+// 自家条目占固定组名 namedGroupKey;其余组(用户的 / 其他工具的)原样
+// 保留,卸载只删自家组。组内容 = {事件: [条目]},工具事件带 matcher/hooks
+// 包装,生命周期事件直接放 handler(官方两种形态都认)。组里不含自家
+// marker 时拒绝覆盖——组名撞车时绝不吞掉别人的组。
+func mergeNamedHooksFile(path string, prof agent.Profile, exe string, mode config.ApprovalMode, install bool) (bool, error) {
+	root := map[string]json.RawMessage{}
+	original, err := os.ReadFile(path)
+	exists := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("failed to read %s: %w", path, err)
+	}
+	if exists && len(bytes.TrimSpace(original)) > 0 {
+		if err := json.Unmarshal(original, &root); err != nil {
+			return false, fmt.Errorf("%s is not valid JSON; refusing to modify: %w", path, err)
+		}
+	}
+
+	gate := wantsGate(prof, mode)
+	if install {
+		timeout := hookTimeout(prof)
+		group := map[string][]json.RawMessage{}
+		for _, ev := range desiredHookEvents(prof, mode) {
+			var entry any
+			if isNamedToolEvent(ev.Event) {
+				// 工具事件:{matcher, hooks:[handler]};matcher 留空 = 全匹配。
+				entry = hookMatcher{
+					Matcher: ev.Matcher,
+					Hooks: []hookCommand{{
+						Type:    "command",
+						Command: commandLine(exe, string(prof.Wire), gate),
+						Timeout: timeout,
+					}},
+				}
+			} else {
+				// 生命周期事件(SessionStart/Stop/…):handler 直接放数组。
+				entry = hookCommand{
+					Type:    "command",
+					Command: commandLine(exe, string(prof.Wire), gate),
+					Timeout: timeout,
+				}
+			}
+			data, err := json.Marshal(entry)
+			if err != nil {
+				return false, err
+			}
+			group[ev.Event] = []json.RawMessage{data}
+		}
+		data, err := json.Marshal(group)
+		if err != nil {
+			return false, err
+		}
+		if raw, ok := root[namedGroupKey]; ok && !containsAnyMarker(raw, string(prof.Wire)) {
+			return false, fmt.Errorf("%s already has a %q group that is not managed by devpilot-hook; refusing to overwrite", path, namedGroupKey)
+		}
+		root[namedGroupKey] = data
+	} else {
+		if _, ok := root[namedGroupKey]; ok {
+			delete(root, namedGroupKey)
+		}
+	}
+
+	data, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	data = append(data, '\n')
+	if exists && bytes.Equal(bytes.TrimSpace(original), bytes.TrimSpace(data)) {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return false, err
+	}
+	if exists {
+		bak := path + ".devpilot.bak"
+		if err := os.WriteFile(bak, original, 0o600); err != nil {
+			return false, fmt.Errorf("failed to back up %s: %w", path, err)
+		}
+	}
+	if err := config.WriteAtomic(path, data, 0o600); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// isNamedToolEvent 判 agy 事件是否工具事件(条目带 matcher/hooks 包装)。
+// 官方文档:PreToolUse/PostToolUse 按 matcher 过滤工具名,其余事件
+// (SessionStart/PreInvocation/PostInvocation/Stop)matcher 被忽略。
+func isNamedToolEvent(event string) bool {
+	return event == "PreToolUse" || event == "PostToolUse"
+}
+
+// mergeHooksFile 把 devpilot-hook 条目合并进 Agent 的 hooks 配置文件
+// (Claude nested 形)。
 //
 // 只增改自家条目：其余 key、其余 hook 条目按原始 JSON 保留；
 // 解析失败时拒绝写入，避免破坏用户配置。条目形状按档案格式渲染
-// (nested / flat / copilot),marker 识别统一按「原始 JSON 含
-// devpilot-hook hook <agent>」——三种格式都把命令串原样写进条目。
+// (nested),marker 识别统一按「原始 JSON 含 devpilot-hook hook <agent>」。
 func mergeHooksFile(path string, prof agent.Profile, exe string, mode config.ApprovalMode, install bool) (bool, error) {
 	root := map[string]json.RawMessage{}
 	original, err := os.ReadFile(path)
@@ -291,7 +380,7 @@ func mergeHooksFile(path string, prof agent.Profile, exe string, mode config.App
 			}
 		}
 		if install && desired[ev.Event] {
-			entry, err := renderEntry(prof, ev, commandLine(exe, string(prof.Wire), gate), timeout)
+			entry, err := renderEntry(prof, ev, commandLine(exe, string(prof.Wire), gate), timeout, gate)
 			if err != nil {
 				return false, err
 			}
@@ -312,13 +401,6 @@ func mergeHooksFile(path string, prof agent.Profile, exe string, mode config.App
 			return false, err
 		}
 		root["hooks"] = data
-	}
-
-	// Cursor 形需要顶层 version 键;已有文件不动用户的 version,缺了才补。
-	if prof.HookFile.Format == agent.FormatFlat {
-		if _, ok := root["version"]; !ok {
-			root["version"] = json.RawMessage("1")
-		}
 	}
 
 	data, err := json.MarshalIndent(root, "", "  ")
@@ -345,30 +427,23 @@ func mergeHooksFile(path string, prof agent.Profile, exe string, mode config.App
 	return true, nil
 }
 
-// renderEntry 按档案格式渲染一条事件条目。
-func renderEntry(prof agent.Profile, ev agent.EventSpec, command string, timeout int) (json.RawMessage, error) {
-	switch prof.HookFile.Format {
-	case agent.FormatFlat:
-		// Cursor:命令直接躺在事件数组,matcher 字段它自己也支持,但
-		// 保持最小形态。
-		return json.Marshal(flatCommand{Command: command, Timeout: timeout})
-	case agent.FormatCopilot:
-		return json.Marshal(copilotCommand{Type: "command", Command: command, TimeoutSec: timeout})
-	default:
-		return json.Marshal(hookMatcher{
-			Matcher: ev.Matcher,
-			Hooks: []hookCommand{{
-				Type:    "command",
-				Command: command,
-				Timeout: timeout,
-			}},
-		})
-	}
+// renderEntry 按档案格式渲染一条 nested 事件条目;failClosed 由档案与
+// 闸门形态决定(grok 支持:hook 进程失败时 agent 侧直接 deny)。
+func renderEntry(prof agent.Profile, ev agent.EventSpec, command string, timeout int, gate bool) (json.RawMessage, error) {
+	return json.Marshal(hookMatcher{
+		Matcher: ev.Matcher,
+		Hooks: []hookCommand{{
+			Type:       "command",
+			Command:    command,
+			Timeout:    timeout,
+			FailClosed: gate && prof.FailClosed,
+		}},
+	})
 }
 
 // isOurEntry 判断一条条目是否由本工具写入:原始 JSON 含任一自家 marker
-// (普通安装 / --gate 闸门安装)即认——三种格式的条目都把命令串原样写进
-// JSON,嵌套形状无关。
+// (普通安装 / --gate 闸门安装)即认——条目把命令串原样写进 JSON,嵌套
+// 形状无关。
 func isOurEntry(raw json.RawMessage, agentName string) bool {
 	return containsAnyMarker(raw, agentName)
 }

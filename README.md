@@ -1,6 +1,6 @@
 # DevPilot hook daemon
 
-The **hook daemon** of the DevPilot project, in [`devpilot-app/hook`](https://github.com/devpilot-app/hook): a long-running Go process on your dev machine that feeds coding-agent hook events (Claude Code / Codex / OpenCode / Gemini CLI / Qwen Code / Grok Build / Cursor CLI / GitHub Copilot CLI) (including approval requests) into the cloud push pipeline and routes approval decisions back to the agent — the loop stays closed even when the app has been killed or the phone is locked.
+The **hook daemon** of the DevPilot project, in [`devpilot-app/hook`](https://github.com/devpilot-app/hook): a long-running Go process on your dev machine that feeds coding-agent hook events (Claude Code / Codex / OpenCode / Gemini CLI / Grok Build / Antigravity CLI / Hermes Agent / Pi) (including approval requests) into the cloud push pipeline and routes approval decisions back to the agent — the loop stays closed even when the app has been killed or the phone is locked.
 
 > **License:** source-available under [FSL-1.1-ALv2](LICENSE.md) — free to install, audit and modify; shipping it (or a substantially similar daemon) as a competing product needs a commercial license. Details under [License](#license).
 
@@ -56,7 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/devpilot-app/hook/main/install.sh |
 On Linux you can also grab `.deb` / `.rpm` / `.tar.gz` from Releases directly.
 
 ```bash
-devpilot-hook install            # writes Claude Code / Codex hooks (add --agent qwen,gemini,grok,cursor,copilot,opencode for the rest) and registers launchd / systemd user auto-start (skipped with a hint in containers/CI; manual fallback: devpilot-hook service install)
+devpilot-hook install            # auto-detects installed agent CLIs and writes their hooks (override with --agent claude,codex,opencode,gemini,grok,antigravity,hermes,pi) and registers launchd / systemd user auto-start (skipped with a hint in containers/CI; manual fallback: devpilot-hook service install)
 devpilot-hook pair               # defaults to the official hosted relay relay.devpilot.app; prints a QR code + pairing code in the terminal
 devpilot-hook pair --relay https://relay.example.com   # explicit relay for self-hosting (dual track)
 devpilot-hook doctor             # checks config, hooks, gateway, relay and queue
@@ -73,25 +73,31 @@ The `pair` address fallback chain: `--relay` > `relay_url` in config.json > offi
 |---|---|---|---|---|---|
 | Claude Code | `claude` | `~/.claude/settings.json` | ✅ `PermissionRequest` answered remotely | ✅ | AskUserQuestion = notify card (Answer at Terminal) |
 | Codex CLI | `codex` | `~/.codex/hooks.json` | ✅ | ✅ | |
-| Qwen Code | `qwen` | `~/.qwen/settings.json` | ✅ `PermissionRequest` | ✅ | PreToolUse gating is a no-op upstream; approvals only via `PermissionRequest` |
-| GitHub Copilot CLI | `copilot` | `~/.copilot/hooks/devpilot.json` | ✅ `permissionRequest` short-circuits the native prompt | ✅ | |
-| Cursor CLI | `agent` / `cursor-agent` | `~/.cursor/hooks.json` (merged with your entries) | gate mode only (`preToolUse`) | ✅ | No native-prompt hook: default mode = notifications only |
-| Gemini CLI | `gemini` | `~/.gemini/settings.json` | gate mode only (`BeforeTool`) | ✅ | See gate mode below |
-| Grok Build | `grok` | `~/.grok/hooks/devpilot.json` | gate mode only (`PreToolUse`) | ✅ | Grok also reads `~/.claude/settings.json`; those entries are suppressed at runtime |
 | OpenCode | `opencode` | global plugin (see below) | ✅ via plugin | ✅ | |
+| Antigravity CLI | `agy` | `~/.gemini/config/hooks.json` (named-key format, merged) | ✅ `PreToolUse` + `auto_approve` replaces the native prompt | ✅ | Default mode: timeout falls back to the native prompt (hooks fail open by design). A named `devpilot` group; your own hook groups are preserved |
+| Grok Build | `grok` | `~/.grok/hooks/devpilot.json` | gate mode only (`PreToolUse`) | ✅ | Grok also reads `~/.claude/settings.json`; those entries are suppressed at runtime. Run `/hooks-trust` per project or grok silently skips hooks |
+| Gemini CLI | `gemini` | `~/.gemini/settings.json` | gate mode only (`BeforeTool`) | ✅ | See gate mode below |
+| Hermes Agent | `hermes` | `~/.hermes/config.yaml` (YAML, merged) + consent allowlist | gate mode only (`pre_tool_call`) | ✅ | Hermes cannot pre-approve its prompts: default mode = notify card via `pre_approval_request`. Hook timeout caps at 300 s, so the approval window does too |
+| Pi | `pi` | global extension `~/.pi/agent/extensions/devpilot-hook.ts` | gate mode only (`tool_call`) | ✅ | Pi ships no permission system: pre-tool-use mode makes DevPilot the only gate; default mode = notify cards, native behavior untouched |
 
-### Gate mode (Gemini / Grok / Cursor with `--approval-mode pre-tool-use`)
+### Gate mode (Gemini / Grok / Hermes / Pi with `--approval-mode pre-tool-use`)
 
 Gemini CLI and Grok Build cannot answer their native permission dialogs from a
-hook (verified in source: their `allow` decisions are no-ops). To approve from
-your phone anyway, install with `--approval-mode pre-tool-use` and launch the
-agent with its no-confirm flag — DevPilot's hook then becomes the **only
-gate**:
+hook (verified in source: their `allow` decisions are no-ops). Hermes cannot
+pre-approve either (its `approve` escalates to a human gate), and Pi ships no
+permission system at all. To approve from your phone anyway, install with
+`--approval-mode pre-tool-use` and launch the agent with its no-confirm flag —
+DevPilot's hook then becomes the **only gate**:
 
 ```bash
 gemini --approval-mode yolo     # DevPilot gate mode
 grok --always-approve           # DevPilot gate mode
+hermes --yolo                   # DevPilot gate mode (hooks still run under yolo)
+pi                              # no flag needed: Pi has no native permission system
 ```
+
+For Grok also run `/hooks-trust` (or launch with `--trust`) inside each
+project folder — an untrusted folder silently skips your own hooks.
 
 In gate mode every mutating tool call waits for your phone: approve = the tool
 runs, deny = the tool is blocked, **timeout / daemon unreachable = blocked

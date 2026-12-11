@@ -5,8 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/devpilot-app/hook/internal/agent"
+	"github.com/devpilot-app/hook/internal/config"
 )
 
 // captureServer 返回一个记录请求体的 204 服务,用于观察客户端转发行为。
@@ -129,20 +135,20 @@ func TestHookProjectDirEnvPerAgent(t *testing.T) {
 		t.Fatalf("gemini 项目根 = %q, want GEMINI_PROJECT_DIR 优先", gotDir)
 	}
 
-	// qwen 无专属变量时回落 CLAUDE_PROJECT_DIR
-	t.Setenv("QWEN_PROJECT_DIR", "")
+	// grok 无专属变量时回落 CLAUDE_PROJECT_DIR
+	t.Setenv("GROK_WORKSPACE_ROOT", "")
 	t.Setenv("GEMINI_PROJECT_DIR", "")
-	runHook([]string{"--dir", paths.Dir, "qwen"},
-		strings.NewReader(`{"session_id":"s2","hook_event_name":"SessionStart","cwd":"/tmp"}`),
+	runHook([]string{"--dir", paths.Dir, "grok"},
+		strings.NewReader(`{"sessionId":"s2","hookEventName":"session_start","cwd":"/tmp"}`),
 		&stdout, &stderr)
 	if gotDir != "/tmp/claude-proj" {
-		t.Fatalf("qwen 项目根 = %q, want 回落 CLAUDE_PROJECT_DIR", gotDir)
+		t.Fatalf("grok 项目根 = %q, want 回落 CLAUDE_PROJECT_DIR", gotDir)
 	}
 }
 
 // TestHookAcceptsNewAgents 新 agent 的 argv 门放行且事件入网关。
 func TestHookAcceptsNewAgents(t *testing.T) {
-	for _, name := range []string{"qwen", "gemini", "grok", "cursor", "copilot"} {
+	for _, name := range []string{"gemini", "grok", "antigravity", "hermes", "pi"} {
 		t.Run(name, func(t *testing.T) {
 			srv, _ := captureServer(t, http.StatusNoContent)
 			paths, _ := newTestPaths(t, portOf(t, srv.URL))
@@ -165,5 +171,58 @@ func TestHookUnknownAgentSilent(t *testing.T) {
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("未知 agent 不应输出: %q", stdout.String())
+	}
+}
+
+// TestHookClientTimeoutCapsPerProfile 档案硬上限联动客户端等待窗:hermes
+// 的 hook timeout 被 clamp 到 300s,客户端窗必须封顶 350s,否则 daemon 的
+// 「无决策」空响应永远追不上 agent 侧超时。
+func TestHookClientTimeoutCapsPerProfile(t *testing.T) {
+	cfg := &config.Config{ApprovalTimeout: 1800}
+	if got := hookClientTimeout(cfg); got != 1850*time.Second {
+		t.Fatalf("无上限档案等待窗 = %v", got)
+	}
+	prof, ok := agent.Lookup("hermes")
+	if !ok || prof.TimeoutCapSeconds != 300 {
+		t.Fatalf("hermes 档案缺 300s 上限: %+v", prof)
+	}
+	if got := hookClientTimeoutFor(cfg, prof); got != 350*time.Second {
+		t.Fatalf("hermes 等待窗应封顶 350s,实际 %v", got)
+	}
+}
+
+// TestGrokPiSessionTitleLookup grok/pi 的会话标题来源(HOME 注入的纯查找):
+// 取不到返回空走原收敛,绝不报错。
+func TestGrokPiSessionTitleLookup(t *testing.T) {
+	home := inHome(t)
+	// grok:sessions/<编码cwd>/<id>/summary.json
+	dir := filepath.Join(home, ".grok", "sessions", "%2Ftmp%2Fproj-x", "01a26531-cb90-7df2-9f94-80fad941863a")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "summary.json"),
+		[]byte(`{"generated_title":"Fix login bug","info":{"id":"01a26531-cb90-7df2-9f94-80fad941863a","cwd":"/tmp/proj-x"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := grokSessionTitle("01a26531-cb90-7df2-9f94-80fad941863a"); got != "Fix login bug" {
+		t.Fatalf("grok 标题 = %q", got)
+	}
+	if got := grokSessionTitle("nope-123"); got != "" {
+		t.Fatalf("查不到应返回空,实际 %q", got)
+	}
+	// pi:sessions/<编码cwd>/<ts>_<id>.jsonl 头部 session_info 记录
+	pdir := filepath.Join(home, ".pi", "agent", "sessions", "--tmp-proj")
+	if err := os.MkdirAll(pdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pdir, "20261211T000000_0192f0c4-0000-7000-8000-000000000077.jsonl"),
+		[]byte("{\"type\":\"session_info\",\"name\":\"Refactor auth\"}\n{\"type\":\"message\",\"role\":\"user\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := piSessionTitle("0192f0c4-0000-7000-8000-000000000077"); got != "Refactor auth" {
+		t.Fatalf("pi 标题 = %q", got)
+	}
+	if got := piSessionTitle("nope-123"); got != "" {
+		t.Fatalf("查不到应返回空,实际 %q", got)
 	}
 }

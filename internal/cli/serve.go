@@ -153,6 +153,12 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 
 	go janitor(ctx, reg, gw, callsTTL)
 
+	// 二进制自愈:磁盘上的可执行文件被升级替换时主动退出(非零码),交给
+	// launchd/systemd 拉起新二进制。brew 升级只换文件不重跑 install,没有
+	// 这道自愈 daemon 会一直跑旧版本。
+	healed := make(chan struct{}, 1)
+	go watchBinaryChange(ctx, serveExecutablePath(), logger, healed)
+
 	// 云元数据公网 IP 探测(仅云服务器;darwin 平台闸直接返回)。后台跑:
 	// 审批路径的 HostInfo.Get 只读缓存,永不等待网络。
 	go hostInfo.RefreshPublicIP(ctx, logger)
@@ -174,6 +180,13 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	case <-ctx.Done():
 		fmt.Fprintln(stdout, "shutting down...")
 		return 0
+	case <-healed:
+		fmt.Fprintln(stdout, "binary changed on disk — exiting for upgrade restart...")
+		// 先停 ctx 让 gateway/relay/engine 走各自的收尾路径,再以非零码退出
+		// (launchd KeepAlive SuccessfulExit=false 只重启非零退出)。
+		stop()
+		time.Sleep(200 * time.Millisecond) // 给监听/上行一拍收尾窗口
+		return exitBinaryChanged
 	case err := <-errCh:
 		if err == nil {
 			return 0
@@ -181,20 +194,23 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		// 端口被占用时退回随机端口，并把实际端口写回配置。
 		if isAddrInUse(err) {
 			fmt.Fprintf(stderr, "port %d in use, falling back to a random port\n", cfg.GatewayPort)
-			return serveOnRandomPort(ctx, cfg, paths, token, wal, reg, calls, adapters, publisher, hostInfo, timeout, stdout, stderr)
+			return serveOnRandomPort(ctx, cfg, paths, token, wal, reg, calls, adapters, publisher, hostInfo, timeout, stdout, stderr, stop, healed)
 		}
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
 }
 
-// serveOnRandomPort 是端口冲突时的退化路径。
+// serveOnRandomPort 是端口冲突时的退化路径。stop 与 healed 由调用方传入:
+// 退化路径同样是长驻服务,二进制自愈必须在这里也生效(2026-12-11 goroutine
+// dump 实证:端口被占的 daemon 收到自愈信号后无人监听,永远跑旧二进制)。
 func serveOnRandomPort(
 	ctx context.Context, cfg *config.Config, paths config.Paths, token string,
 	wal *queue.WAL, reg *event.Registry, calls *event.CallIndex,
 	adapters map[wire.Agent]agent.Adapter,
 	publisher gateway.Publisher, hostInfo *agent.HostInfoProvider,
 	timeout time.Duration, stdout, stderr io.Writer,
+	stop context.CancelFunc, healed <-chan struct{},
 ) int {
 	gw, err := gateway.New(gateway.Params{
 		Addr:                   "127.0.0.1:0",
@@ -246,11 +262,21 @@ func serveOnRandomPort(
 		}
 	}
 
-	if err := <-errCh; err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
+	select {
+	case <-ctx.Done():
+		return 0
+	case err := <-errCh:
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	case <-healed:
+		fmt.Fprintln(stdout, "binary changed on disk — exiting for upgrade restart...")
+		stop()
+		time.Sleep(200 * time.Millisecond)
+		return exitBinaryChanged
 	}
-	return 0
 }
 
 // selfHealHooks 启动时幂等重写 hooks 条目(brew 升级不重跑 install 的保险):

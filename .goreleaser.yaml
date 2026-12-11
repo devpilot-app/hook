@@ -59,15 +59,16 @@ homebrew_casks:
         # StagedPath 模板变量会原样输出 Homebrew 的同名 token，由其执行期展开
         # 成实际 staging 路径（不能直接写花括号字面量，会被当成 Go 模板解析）。
         # 注意：新 DSL 是结构化步骤，#{staged_path} 这类 Ruby 插值不可用。
+        # 只保留去 quarantine 这一步——service 重注册步骤已于 2026-12-11 删除：
+        # Homebrew 7 起 install steps 跑在 seatbelt 沙箱里（HOME 被换成沙箱假
+        # 路径、launchctl bootstrap 被拒），重注册既不可能生效还会把 daemon
+        # 杀死且起不来。升级后的进程换代由 daemon 二进制自愈负责：检测到自身
+        # 可执行文件被替换即非零退出，launchd KeepAlive（SuccessfulExit=false）
+        # 拉起新二进制。
         install_steps: |
           # cask 也会在 Linux 的 Homebrew 上生成安装块，而 Linux 没有 xattr。
           on_macos do
             run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/devpilot-hook"]
-          end
-          # 升级换掉二进制后，launchd 缓存的代码签名要求仍绑在旧 build 上，
-          # 已注册的 agent 会以 OS_REASON_CODESIGNING 被拒；重装 cask 时自动重新注册服务。
-          on_macos do
-            run "/bin/sh", args: ["-c", "if [ -f \"$HOME/Library/LaunchAgents/com.twotwoba.devpilot-hook.plist\" ]; then command -v devpilot-hook >/dev/null && devpilot-hook service install; fi"]
           end
 
 # Linux：deb / rpm 便于服务器与桌面无人值守安装。

@@ -213,11 +213,13 @@ type tmuxInfo struct {
 //     进程——「pane_current_command == agent 且 pane_current_path ==
 //     项目根」即可恢复归属(paneByProject)。全落空 = 真不在 tmux
 //     附近,不带 header,网关按无会话处理(宁缺毋滥)。
-//  4. pane 标题精锚(claude 专属,深探内部):Claude Code 把会话标题写进
-//     终端标题(tmux pane_title 可见),而标题就记在 hook 输入的
-//     transcript_path 里(ai-title / agent-name 记录)。引擎后台化的
-//     Claude 会话(bg 模式,argv 无 session id)靠它定位到真实 pane;
-//     同项目多候选时标题唯一相等才算命中,推断级收敛只是兜底(converge
+//  4. pane 标题精锚(claude/codex 专属,深探内部):两家 CLI 都把会话名写进
+//     终端标题(tmux pane_title 可见),会话名各有来源——claude 读
+//     transcript_path 里的 ai-title/agent-name 记录;codex 按 session id 查
+//     ~/.codex/session_index.jsonl 的 thread_name(首个 prompt 后秒级生成,
+//     pane_title 是「名字 | 项目」组合串,须子串匹配)。引擎后台化的会话
+//     (claude bg / codex agents·resume 形态,argv 无 session id)靠它定位到
+//     真实 pane;同项目多候选时唯一命中才算,推断级收敛只是兜底(converge
 //     产出带 guess 标记,不会覆盖已有锚点)。
 func tmuxProbe(body []byte, cfg *config.Config, agentName, projectDir string) tmuxInfo {
 	// 事件名已按 agent 档案归一化(Gemini Notification → PermissionRequest
@@ -400,36 +402,100 @@ func paneByProject(ctx context.Context, projectRoot, agentName, sessionID, trans
 	if len(sessionHits) > 1 {
 		return tmuxInfo{}
 	}
-	// 标题精锚:引擎后台化的 Claude 会话(claude bg)argv 里没有 session id,
-	// 上面的精锚永不命中;pane 标题由 Claude Code 写成会话标题,transcript
-	// 里就有同一份——唯一相等即确定性归属。只在多候选时才读标题文件
-	// (单候选直接收敛,常规路径不付读盘成本);非 claude 不读(其他 agent
-	// 的 transcript 没有这套记录)。
-	if len(agentHits) >= 2 && prof.Wire == wire.AgentClaude &&
-		strings.TrimSpace(transcriptPath) != "" {
-		if hit, ok := paneByTitle(agentHits, sessionDisplayTitles(transcriptPath)); ok {
-			return hit.info
+	// 标题精锚:引擎后台化的会话(claude bg / codex agents·resume)argv 里没有
+	// session id,上面的精锚永不命中;pane 标题由 CLI 写成会话标题,两侧各有
+	// 自己的会话名来源——唯一相等(claude)/唯一包含(codex)即确定性归属。
+	// 只在多候选时才取会话名(单候选直接收敛,常规路径不付读盘成本);
+	// 无证据源的 agent 不读(claude/codex 之外没有可锚的名字)。
+	if len(agentHits) >= 2 {
+		switch {
+		case prof.Wire == wire.AgentClaude && strings.TrimSpace(transcriptPath) != "":
+			// claude:transcript(ai-title/agent-name 记录)归一后与 pane 标题全等。
+			if hit, ok := paneByTitle(agentHits, sessionDisplayTitles(transcriptPath), false); ok {
+				return hit.info
+			}
+		case prof.Wire == wire.AgentCodex && strings.TrimSpace(sessionID) != "":
+			// codex:session_index.jsonl 的 thread_name ⊂ pane 标题——pane_title
+			// 是「名字 | 项目」组合串,须子串匹配(2026-12-11 真机实证)。
+			if name := codexThreadName(sessionID); name != "" {
+				if hit, ok := paneByTitle(agentHits, []string{name}, true); ok {
+					return hit.info
+				}
+			}
 		}
 	}
 	return convergePaneRows(agentHits)
 }
 
-// paneByTitle 在已过 ps 终验的候选里按 pane 标题精锚:候选标题归一后与会话
-// 标题集合唯一相等才算命中;零命中或多命中返回 false,交回推断级收敛。
-func paneByTitle(rows []paneProjectRow, titles []string) (paneProjectRow, bool) {
-	if len(rows) == 0 || len(titles) == 0 {
+// paneByTitle 在已过 ps 终验的候选里按 pane 标题精锚:substring=false 为归一
+// 全等(claude,标题就是会话名),substring=true 为归一子串包含(codex,标题是
+// 「名字 | 项目」组合)。命中必须唯一;零命中或多命中返回 false,交回推断级
+// 收敛。
+func paneByTitle(rows []paneProjectRow, names []string, substring bool) (paneProjectRow, bool) {
+	if len(rows) == 0 || len(names) == 0 {
 		return paneProjectRow{}, false
 	}
 	var hits []paneProjectRow
 	for _, row := range rows {
-		if title := normalizePaneTitle(row.title); title != "" && slices.Contains(titles, title) {
-			hits = append(hits, row)
+		title := normalizePaneTitle(row.title)
+		if title == "" {
+			continue
+		}
+		for _, name := range names {
+			name = normalizePaneTitle(name)
+			if name == "" {
+				continue
+			}
+			if title == name || (substring && strings.Contains(title, name)) {
+				hits = append(hits, row)
+				break
+			}
 		}
 	}
 	if len(hits) == 1 {
 		return hits[0], true
 	}
 	return paneProjectRow{}, false
+}
+
+// codexIndexPath 返回 codex 会话索引(session_index.jsonl)路径:CODEX_HOME
+// 优先,缺省 ~/.codex。变量供测试注入。
+var codexIndexPath = func() string {
+	if home := os.Getenv("CODEX_HOME"); home != "" {
+		return filepath.Join(home, "session_index.jsonl")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".codex", "session_index.jsonl")
+}
+
+// codexThreadName 按 session id 查 codex 会话索引里的线程名。codex 在首个
+// prompt 后秒级生成会话名写入该索引,一行一个 JSON {id, thread_name,
+// updated_at};同 id 多行时以最后一条为准。查不到/文件缺失返回空,不报错
+// ——会话名只是归属证据之一,取不到就走原收敛路径。
+func codexThreadName(sessionID string) string {
+	path := codexIndexPath()
+	if path == "" || strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	var name string
+	for line := range strings.SplitSeq(string(data), "\n") {
+		var rec struct {
+			ID         string `json:"id"`
+			ThreadName string `json:"thread_name"`
+		}
+		if json.Unmarshal([]byte(line), &rec) == nil && rec.ID == sessionID && rec.ThreadName != "" {
+			name = rec.ThreadName // 同 id 多行时最后一条胜出
+		}
+	}
+	return name
 }
 
 // sessionTitleMaxScan 是标题扫描的单文件读取上限。transcript 是行式 JSON,

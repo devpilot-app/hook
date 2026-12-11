@@ -971,6 +971,11 @@ func writeTranscript(t *testing.T, lines ...string) string {
 // 标题各不相同。activities 用参数控制(同分并列 / 分出胜负)。
 func bgPaneStubs(t *testing.T, activityA, activityB string, titleA, titleB string) {
 	t.Helper()
+	// 放宽探测超时(同 fakeTmux 的理由):首次 fork/exec 在 -race 整套并行
+	// 时可能被 CPU 饿超过生产 2s 兜底,ctx 到期探测直接落空 → 偶发 flake。
+	oldTimeout := tmuxProbeTimeout
+	tmuxProbeTimeout = 10 * time.Second
+	t.Cleanup(func() { tmuxProbeTimeout = oldTimeout })
 	bin := t.TempDir()
 	tmuxStub := "#!/bin/sh\ncase \"$*\" in\n" +
 		"*list-panes*)" +
@@ -994,9 +999,13 @@ func bgPaneStubs(t *testing.T, activityA, activityB string, titleA, titleB strin
 	t.Setenv("CLAUDE_PROJECT_DIR", "")
 }
 
-// hookStopPost 以 Stop 事件跑一遍 runHook,抓回 tmux 相关 header。
-func hookStopPost(t *testing.T, sessionID, transcriptPath string) (session, window, pane, guess string) {
+// hookStopPost 以 Stop 事件跑一遍 runHook,抓回 tmux 相关 header。agent 为空
+// 按 claude 处理。
+func hookStopPost(t *testing.T, agent, sessionID, transcriptPath string) (session, window, pane, guess string) {
 	t.Helper()
+	if agent == "" {
+		agent = "claude"
+	}
 	var sessionH, windowH, paneH, guessH string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sessionH = r.Header.Get("X-DevPilot-Tmux-Session")
@@ -1013,7 +1022,7 @@ func hookStopPost(t *testing.T, sessionID, transcriptPath string) (session, wind
 	}
 	body += `}`
 	var stdout, stderr bytes.Buffer
-	runHook([]string{"--dir", paths.Dir, "claude"}, strings.NewReader(body), &stdout, &stderr)
+	runHook([]string{"--dir", paths.Dir, agent}, strings.NewReader(body), &stdout, &stderr)
 	return sessionH, windowH, paneH, guessH
 }
 
@@ -1026,7 +1035,7 @@ func TestHookTmuxTitleAnchorBgWorker(t *testing.T) {
 		`{"type":"ai-title","aiTitle":"Alpha card","sessionId":"aaa"}`,
 		`{"type":"some-record","data":"filler"}`,
 		`{"type":"ai-title","aiTitle":"Beta card","sessionId":"bbb"}`)
-	session, window, pane, guess := hookStopPost(t, "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
+	session, window, pane, guess := hookStopPost(t, "claude", "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
 	if session != "beta" || window != "0" || pane != "%1" {
 		t.Fatalf("session/window/pane = %q/%q/%q, want beta/0/%%1(标题精锚)", session, window, pane)
 	}
@@ -1040,7 +1049,7 @@ func TestHookTmuxTitleAnchorBgWorker(t *testing.T) {
 func TestHookTmuxTitleAnchorAgentNameFallback(t *testing.T) {
 	bgPaneStubs(t, "50", "50", "Alpha card", "Beta card")
 	transcript := writeTranscript(t, `{"type":"agent-name","agentName":"Beta card","sessionId":"bbb"}`)
-	session, _, _, guess := hookStopPost(t, "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
+	session, _, _, guess := hookStopPost(t, "claude", "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
 	if session != "beta" {
 		t.Fatalf("session = %q, want beta(agent-name 回落)", session)
 	}
@@ -1054,7 +1063,7 @@ func TestHookTmuxTitleAnchorAgentNameFallback(t *testing.T) {
 func TestHookTmuxTitleAnchorAmbiguous(t *testing.T) {
 	bgPaneStubs(t, "50", "50", "Same card", "Same card")
 	transcript := writeTranscript(t, `{"type":"ai-title","aiTitle":"Same card","sessionId":"aaa"}`)
-	session, _, _, guess := hookStopPost(t, "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
+	session, _, _, guess := hookStopPost(t, "claude", "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
 	if session != "" || guess != "" {
 		t.Fatalf("session/guess = %q/%q, want 都为空(标题并列 + 推断并列,放弃)", session, guess)
 	}
@@ -1064,6 +1073,9 @@ func TestHookTmuxTitleAnchorAmbiguous(t *testing.T) {
 // 进程时不得采纳(ps 终验在前);另一 pane 有 agent 但标题不符 → 只剩单候选,
 // 走推断级(带 guess 标记)。
 func TestHookTmuxTitleAnchorNeedsSubtreeAgent(t *testing.T) {
+	oldTimeout := tmuxProbeTimeout
+	tmuxProbeTimeout = 10 * time.Second
+	t.Cleanup(func() { tmuxProbeTimeout = oldTimeout })
 	bin := t.TempDir()
 	tmuxStub := "#!/bin/sh\ncase \"$*\" in\n" +
 		"*list-panes*)" +
@@ -1087,7 +1099,7 @@ func TestHookTmuxTitleAnchorNeedsSubtreeAgent(t *testing.T) {
 	t.Setenv("CLAUDE_PROJECT_DIR", "")
 
 	transcript := writeTranscript(t, `{"type":"ai-title","aiTitle":"Alpha card","sessionId":"aaa"}`)
-	session, _, _, guess := hookStopPost(t, "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
+	session, _, _, guess := hookStopPost(t, "claude", "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", transcript)
 	if session != "beta" {
 		t.Fatalf("session = %q, want beta(无 agent 子树的标题命中不采纳,回落推断)", session)
 	}
@@ -1100,7 +1112,7 @@ func TestHookTmuxTitleAnchorNeedsSubtreeAgent(t *testing.T) {
 // 原推断级收敛:header 照带,但必须带 guess 标记——daemon 据此不覆盖已有锚点。
 func TestHookTmuxGuessHeaderOnConverge(t *testing.T) {
 	bgPaneStubs(t, "50", "99", "Alpha card", "Beta card")
-	session, _, pane, guess := hookStopPost(t, "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", "")
+	session, _, pane, guess := hookStopPost(t, "claude", "cc07dd44-94e3-40d3-8e1a-5119769ecf6b", "")
 	if session != "beta" || pane != "%1" {
 		t.Fatalf("session/pane = %q/%q, want beta/%%1(activity 决胜)", session, pane)
 	}
@@ -1112,6 +1124,9 @@ func TestHookTmuxGuessHeaderOnConverge(t *testing.T) {
 // TestHookTmuxTitleAnchorClaudeOnly 标题证据仅对 claude 生效:codex 的
 // transcript 没有这套记录,即使 pane 标题碰巧相同也不采纳(回落推断级)。
 func TestHookTmuxTitleAnchorClaudeOnly(t *testing.T) {
+	oldTimeout := tmuxProbeTimeout
+	tmuxProbeTimeout = 10 * time.Second
+	t.Cleanup(func() { tmuxProbeTimeout = oldTimeout })
 	bin := t.TempDir()
 	tmuxStub := "#!/bin/sh\ncase \"$*\" in\n" +
 		"*list-panes*)" +
@@ -1216,23 +1231,74 @@ func TestParsePaneProjectRowsTitle(t *testing.T) {
 	}
 }
 
-// TestPaneByTitle 纯函数:唯一相等才命中;零命中 / 多命中 / 空标题不猜。
+// TestPaneByTitle 纯函数:唯一命中才采纳(exact 全等 / substring 子串两模式);
+// 零命中 / 多命中 / 空标题不猜。
 func TestPaneByTitle(t *testing.T) {
 	row := func(session, title string) paneProjectRow {
 		return paneProjectRow{info: tmuxInfo{session: session}, title: title}
 	}
 	rows := []paneProjectRow{row("alpha", "✳ A card"), row("beta", "B card")}
-	if hit, ok := paneByTitle(rows, []string{"A card"}); !ok || hit.info.session != "alpha" {
-		t.Fatalf("唯一命中 = %+v %v, want alpha", hit, ok)
+	if hit, ok := paneByTitle(rows, []string{"A card"}, false); !ok || hit.info.session != "alpha" {
+		t.Fatalf("全等唯一命中 = %+v %v, want alpha", hit, ok)
 	}
-	if _, ok := paneByTitle(rows, []string{"nope"}); ok {
+	if _, ok := paneByTitle(rows, []string{"nope"}, false); ok {
 		t.Fatalf("零命中不应命中")
 	}
-	if _, ok := paneByTitle([]paneProjectRow{row("a", "same"), row("b", "same")}, []string{"same"}); ok {
+	if _, ok := paneByTitle([]paneProjectRow{row("a", "same"), row("b", "same")}, []string{"same"}, false); ok {
 		t.Fatalf("多命中不应命中")
 	}
-	if _, ok := paneByTitle([]paneProjectRow{row("a", "")}, []string{""}); ok {
+	if _, ok := paneByTitle([]paneProjectRow{row("a", "")}, []string{""}, false); ok {
 		t.Fatalf("空标题不参与匹配")
+	}
+
+	// 子串模式(codex:pane_title 是「名字 | 项目」组合串)。
+	composed := []paneProjectRow{row("alpha", "A card | proj"), row("beta", "B card | proj")}
+	if hit, ok := paneByTitle(composed, []string{"A card"}, true); !ok || hit.info.session != "alpha" {
+		t.Fatalf("子串唯一命中 = %+v %v, want alpha", hit, ok)
+	}
+	if _, ok := paneByTitle(composed, []string{"card"}, true); ok {
+		t.Fatalf("子串多命中不应命中(两个标题都含 card)")
+	}
+	if _, ok := paneByTitle(composed, []string{"C card"}, false); ok {
+		t.Fatalf("全等模式不应用子串命中")
+	}
+	if _, ok := paneByTitle(composed, []string{"zzz"}, true); ok {
+		t.Fatalf("子串零命中不应命中")
+	}
+}
+
+// TestCodexThreadName codex 会话索引查询:按 id 取 thread_name,同 id 多行
+// 以最后一条为准;损坏行跳过、缺文件返回空、CODEX_HOME 路径生效。
+func TestCodexThreadName(t *testing.T) {
+	dir := t.TempDir()
+	oldPath := codexIndexPath
+	codexIndexPath = func() string { return filepath.Join(dir, "session_index.jsonl") }
+	t.Cleanup(func() { codexIndexPath = oldPath })
+
+	index := "" +
+		`{"id":"aaa","thread_name":"old name","updated_at":"1"}` + "\n" +
+		`garbage line` + "\n" +
+		`{"id":"bbb","thread_name":" Beta card ","updated_at":"2"}` + "\n" +
+		`{"id":"aaa","thread_name":"new name","updated_at":"3"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "session_index.jsonl"), []byte(index), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := codexThreadName("aaa"); got != "new name" {
+		t.Fatalf("thread_name = %q, want new name(最后一条为准)", got)
+	}
+	if got := codexThreadName("bbb"); got != " Beta card " {
+		t.Fatalf("thread_name = %q, want 原值(归一交给匹配端)", got)
+	}
+	if got := codexThreadName("missing"); got != "" {
+		t.Fatalf("未知 id 应返回空,实际 %q", got)
+	}
+	if got := codexThreadName(""); got != "" {
+		t.Fatalf("空 id 应返回空,实际 %q", got)
+	}
+	codexIndexPath = func() string { return filepath.Join(dir, "missing.jsonl") }
+	if got := codexThreadName("aaa"); got != "" {
+		t.Fatalf("缺文件应返回空,实际 %q", got)
 	}
 }
 
@@ -1304,5 +1370,128 @@ func TestLiveTmuxPaneByProject(t *testing.T) {
 	}
 	if found == 0 {
 		t.Log("本机当前没有可归属的同项目 pane(可能都探空)——人工核对 tmux 状态")
+	}
+
+	// codex 段:session_index.jsonl 里每个 thread 跑一遍真实 paneByProject。
+	// 索引不带 cwd,跨项目会话会被 cwd 预筛自然跳过。
+	home, err = os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexData, err := os.ReadFile(filepath.Join(home, ".codex", "session_index.jsonl"))
+	if err != nil {
+		t.Log("无 codex 会话索引,跳过 codex 段:", err)
+		return
+	}
+	for line := range strings.SplitSeq(string(indexData), "\n") {
+		var rec struct {
+			ID         string `json:"id"`
+			ThreadName string `json:"thread_name"`
+		}
+		if json.Unmarshal([]byte(line), &rec) != nil || rec.ID == "" || len(rec.ID) < 8 {
+			continue
+		}
+		info := paneByProject(ctx, project, "codex", rec.ID, "")
+		if info.session == "" {
+			continue
+		}
+		found++
+		guessMark := ""
+		if info.guessed {
+			guessMark = " (guess)"
+		}
+		t.Logf("codex %s (%s) → session=%q window=%q pane=%q%s",
+			rec.ID[:8], rec.ThreadName, info.session, info.window, info.pane, guessMark)
+		out, err := exec.Command("tmux", "list-sessions", "-F", "#{session_name}").Output()
+		if err != nil {
+			t.Fatalf("tmux list-sessions: %v", err)
+		}
+		if !slices.Contains(strings.Split(strings.TrimSpace(string(out)), "\n"), info.session) {
+			t.Fatalf("探到的 codex 会话名 %q 不在 list-sessions 输出里", info.session)
+		}
+	}
+}
+
+// codexPaneStubs 是 codex 后台化形态的 tmux/ps 桩:两个同项目 pane,pane 里
+// 跑 zsh→codex 子树(argv 无 session id),标题为「会话名 | 项目」组合串。
+func codexPaneStubs(t *testing.T, titleA, titleB, activityA, activityB string) {
+	t.Helper()
+	// 放宽探测超时(同 fakeTmux):fork/exec 冷启动在负载下会超生产 2s 兜底。
+	oldTimeout := tmuxProbeTimeout
+	tmuxProbeTimeout = 10 * time.Second
+	t.Cleanup(func() { tmuxProbeTimeout = oldTimeout })
+	bin := t.TempDir()
+	tmuxStub := "#!/bin/sh\ncase \"$*\" in\n" +
+		"*list-panes*)" +
+		"printf 'alpha\\t0\\t/tmp/proj-x\\t1\\t1\\t" + activityA + "\\t4242\\t%%0\\t" + titleA + "\\n" +
+		"beta\\t0\\t/tmp/proj-x\\t1\\t1\\t" + activityB + "\\t4244\\t%%1\\t" + titleB + "\\n';;" +
+		"*)echo 'WRONG 9';;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(tmuxStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	psStub := "#!/bin/sh\ncat <<'EOF'\n" +
+		"  4242       1 -zsh\n" +
+		"  4243    4242 codex agents\n" +
+		"  4244       1 -zsh\n" +
+		"  4245    4244 codex resume 01a2650d\n" +
+		"EOF\n"
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(psStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUX", "")
+	t.Setenv("CLAUDE_PROJECT_DIR", "")
+	t.Setenv("CODEX_PROJECT_DIR", "")
+}
+
+// writeCodexIndex 落一份 codex 会话索引,并把 codexIndexPath 指过去。
+func writeCodexIndex(t *testing.T, lines ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	oldPath := codexIndexPath
+	codexIndexPath = func() string { return filepath.Join(dir, "session_index.jsonl") }
+	t.Cleanup(func() { codexIndexPath = oldPath })
+	if err := os.WriteFile(filepath.Join(dir, "session_index.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestHookTmuxTitleAnchorCodex codex 后台化会话标题精锚:session_index 的
+// thread_name ⊂ pane_title(「名字 | 项目」组合串)唯一命中即确定性归属,
+// 不带 guess 标记。
+func TestHookTmuxTitleAnchorCodex(t *testing.T) {
+	codexPaneStubs(t, "回复收到 | proj-x", "别的会话 | proj-x", "50", "50")
+	writeCodexIndex(t, `{"id":"01a2650d-96d0-7812-a80a-7f3d9fd4e39b","thread_name":"回复收到","updated_at":"1"}`)
+	session, window, pane, guess := hookStopPost(t, "codex", "01a2650d-96d0-7812-a80a-7f3d9fd4e39b", "")
+	if session != "alpha" || window != "0" || pane != "%0" {
+		t.Fatalf("session/window/pane = %q/%q/%q, want alpha/0/%%0(codex 标题精锚)", session, window, pane)
+	}
+	if guess != "" {
+		t.Fatalf("标题精锚是确凿证据,不应带 guess 标记")
+	}
+}
+
+// TestHookTmuxTitleAnchorCodexAmbiguous 两个 pane 标题都含同名 → 证据不唯一,
+// 回落推断级;同分并列时放弃 → 不带任何 header。
+func TestHookTmuxTitleAnchorCodexAmbiguous(t *testing.T) {
+	codexPaneStubs(t, "回复收到 | proj-x", "回复收到续 | proj-x", "50", "50")
+	writeCodexIndex(t, `{"id":"01a2650d-96d0-7812-a80a-7f3d9fd4e39b","thread_name":"回复收到","updated_at":"1"}`)
+	session, _, _, guess := hookStopPost(t, "codex", "01a2650d-96d0-7812-a80a-7f3d9fd4e39b", "")
+	if session != "" || guess != "" {
+		t.Fatalf("session/guess = %q/%q, want 都为空(子串多命中 + 推断并列,放弃)", session, guess)
+	}
+}
+
+// TestHookTmuxTitleAnchorCodexUnnamed index 里查无此 id(命名前窗口期/老会话)
+// → 无标题证据,走推断级(带 guess 标记)。
+func TestHookTmuxTitleAnchorCodexUnnamed(t *testing.T) {
+	codexPaneStubs(t, "proj-x", "别的会话 | proj-x", "50", "99")
+	writeCodexIndex(t, `{"id":"someone-else","thread_name":"别人的会话","updated_at":"1"}`)
+	session, _, _, guess := hookStopPost(t, "codex", "01a2650d-96d0-7812-a80a-7f3d9fd4e39b", "")
+	if session != "beta" {
+		t.Fatalf("session = %q, want beta(查无名字回落推断级)", session)
+	}
+	if guess != "1" {
+		t.Fatalf("推断级结果应带 guess=1 标记,实际 %q", guess)
 	}
 }

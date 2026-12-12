@@ -2,7 +2,7 @@ module github.com/devpilot-app/hook
 
 go 1.26.0
 
-require github.com/devpilot-app/apns v0.13.0
+require github.com/devpilot-app/apns v0.16.0
 
 require (
 	github.com/libp2p/go-libp2p v0.52.0
@@ -10,6 +10,7 @@ require (
 	github.com/pion/stun/v3 v3.1.7
 	github.com/quic-go/quic-go v0.64.1
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
+	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/crypto v0.59.0
 )
 
@@ -85,7 +86,6 @@ require (
 	go.uber.org/mock v0.6.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.28.0 // indirect
-	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 // indirect
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/net v0.62.0 // indirect

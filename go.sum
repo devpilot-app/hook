@@ -16,8 +16,8 @@ github.com/decred/dcrd/crypto/blake256 v1.1.0 h1:zPMNGQCm0g4QTY27fOCorQW7EryeQ/U
 github.com/decred/dcrd/crypto/blake256 v1.1.0/go.mod h1:2OfgNZ5wDpcsFmHmCK5gZTPcCXqlm2ArzUIkw9czNJo=
 github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 h1:5RVFMOWjMyRy8cARdy79nAmgYw3hK/4HUq48LQ6Wwqo=
 github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1/go.mod h1:ZXNYxsqcloTdSy/rNShjYzMhyjf0LaoftYK0p+A3h40=
-github.com/devpilot-app/apns v0.13.0 h1:CkOTUZUuu8/SvCpePEvfyi0aIye5ypHsB31CH21c3w0=
-github.com/devpilot-app/apns v0.13.0/go.mod h1:r2lZW0W7aih1tbJ5ZQIGchhi8GkA1B4paIBAl7x2Q7A=
+github.com/devpilot-app/apns v0.16.0 h1:pDr0mH/TZ/6VLHPD9tCBrbWquCmvSfBkKRSdVpbDwH0=
+github.com/devpilot-app/apns v0.16.0/go.mod h1:r2lZW0W7aih1tbJ5ZQIGchhi8GkA1B4paIBAl7x2Q7A=
 github.com/dunglas/httpsfv v1.1.2 h1:432E+FKy2DLMbVcZeAnOuM7nhyJ4vTiH7b9iXJ/Dkmc=
 github.com/dunglas/httpsfv v1.1.2/go.mod h1:zID2mqw9mFsnt7YC3vYQ9/cjq30q41W+1AnDwH8TiMg=
 github.com/filecoin-project/go-clock v0.1.0 h1:SFbYIM75M8NnFm1yMHhN9Ahy3W5bEZV9gd6MPfXbKVU=

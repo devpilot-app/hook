@@ -93,3 +93,14 @@ Next steps:
   ${BIN} install            # write hooks config and register the auto-start service (manual fallback: ${BIN} service install)
   ${BIN} pair --relay https://relay.example.com
 EOF
+
+# macOS 本地网络授权提示:装完 install、daemon 拉起后系统弹窗随即出现,
+# 先把原因说在屏幕上(弹窗文案是系统定死的,解释只能放在我们自己的输出里)。
+if [ "$os" = "darwin" ]; then
+  cat <<'EOF'
+
+  note: macOS will show a Local Network permission prompt for the devpilot-hook daemon — choose "Allow".
+    Direct Link uses it to reach this Mac from your iPhone when both are on the same Wi-Fi.
+    If missed: System Settings > Privacy & Security > Local Network.
+EOF
+fi

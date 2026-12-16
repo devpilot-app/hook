@@ -13,6 +13,7 @@ import (
 
 	"github.com/devpilot-app/hook/internal/agent"
 	"github.com/devpilot-app/hook/internal/config"
+	"github.com/devpilot-app/hook/internal/localnet"
 )
 
 type checkResult struct {
@@ -36,6 +37,40 @@ func checkDirect(cfg *config.Config) checkResult {
 	}
 	return checkResult{"direct", "ok", fmt.Sprintf("ssh_port=%d fingerprints=%d first=%s…",
 		cfg.SSHPort, len(fps), fps[0][:16])}
+}
+
+// localnetState / localnetStateOf 供 doctor 与测试替换(localnet 包读真实
+// 策略库,单测不碰)。
+var (
+	localnetState   = localnet.CurrentState
+	localnetStateOf = localnet.StateOf
+)
+
+// checkLocalNetwork 把 localnet 状态翻译成 doctor 行。Unknown 由调用方省行
+// ——不确定的状态不输出,避免「一切正常」的误导。
+func checkLocalNetwork(st localnet.State) (checkResult, bool) {
+	switch st {
+	case localnet.StateAllowed:
+		return checkResult{"localnet", "ok", "allowed"}, true
+	case localnet.StateDenied:
+		return checkResult{"localnet", "warn",
+			"denied — enable devpilot-hook in System Settings > Privacy & Security > Local Network (Direct Link on the same Wi-Fi needs it)"}, true
+	case localnet.StateUndecided:
+		return checkResult{"localnet", "warn",
+			"not decided yet — macOS asks the first time the daemon needs the local network; LAN punching stays blocked until allowed"}, true
+	}
+	return checkResult{}, false
+}
+
+// checkDaemonLocalNetwork 诊断 **daemon 稳定副本**的授权状态(真正打洞的
+// 文件是它,不是 doctor 进程自己——本地网络授权按真实路径记账,两者是
+// 两条身份)。daemon 未按稳定副本形态安装(老版本 install)时省行。
+func checkDaemonLocalNetwork(paths config.Paths) (checkResult, bool) {
+	daemon := paths.DaemonPath()
+	if _, err := os.Stat(daemon); err != nil {
+		return checkResult{}, false
+	}
+	return checkLocalNetwork(localnetStateOf(daemon))
 }
 
 func runDoctor(args []string, stdout, stderr io.Writer) int {
@@ -86,6 +121,11 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 		checks = append(checks, checkRelayHealth(cfg))
 		checks = append(checks, checkDirect(cfg))
+		// macOS 本地网络授权:被拒/未决定时打洞必被静默拦截(spike 定论),
+		// 这行要说在用户对着网络白排查之前。诊断对象是 daemon 的稳定副本。
+		if r, show := checkDaemonLocalNetwork(paths); show {
+			checks = append(checks, r)
+		}
 	}
 
 	// 逐档案检查全部 hooks 型 agent(未安装只 warn 不 fail——缺席不破坏

@@ -7,10 +7,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/devpilot-app/hook/internal/agent"
 	"github.com/devpilot-app/hook/internal/config"
+	"github.com/devpilot-app/hook/internal/localnet"
 	"github.com/devpilot-app/hook/internal/service"
 )
 
@@ -94,6 +97,12 @@ func autoRegisterService(exe, dir string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// goos 是运行平台(测试缝:install 的本地网络说明行只在 darwin 打印)。
+var goos = runtime.GOOS
+
+// localnetSupported 与 doctor 的 localnet 行共用 localnet 包,测试可替换。
+var localnetSupported = localnet.Supported
+
 func runInstall(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -155,6 +164,37 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
+	}
+	// 服务管理器必须指向状态目录下的**稳定真实文件**:macOS 本地网络授权
+	// 按真实路径记账,Homebrew 符号链接会被解析到 Caskroom 版本目录,每次
+	// 升级换路径必重弹(2026-12-16 spike E1–E3)。hooks 配置仍用 exe
+	// (终端子进程自动放行,无隐私问题)。
+	daemonExe, err := ensureStableDaemonCopy(exe, paths)
+	if err != nil {
+		// 复制失败不阻塞安装:回退到旧形态(安装源路径),只是升级会重弹
+		fmt.Fprintf(stderr, "note: daemon stable copy failed (%v) — the service will track the install path directly\n", err)
+		daemonExe = exe
+	} else {
+		// 记录本次安装的真实源路径:serve 的换代 watcher 只盯它,
+		// 防止并存的其他安装形态(brew / install.sh)互相劫持当源。
+		if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+			cfg.DaemonSourcePath = resolved
+		} else {
+			cfg.DaemonSourcePath = exe
+		}
+	}
+	// 上面补了 daemon_source_path,这里补一次落盘(与首次 Save 幂等)
+	if err := cfg.Save(paths); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	// 弹窗说明必须打在注册服务**之前**:daemon 重启后 1–3 秒内系统弹窗就
+	// 会出现,说明要先在屏幕上。为何弹/为何需要 Direct Link,一句话说清。
+	if goos == "darwin" && !cfg.DisableDirect && localnetSupported() {
+		fmt.Fprintf(stdout, "note: macOS will show a Local Network permission prompt for the devpilot-hook daemon — choose \"Allow\".\n"+
+			"  Direct Link uses it to reach this Mac from your iPhone when both are on the same Wi-Fi.\n"+
+			"  If missed: System Settings > Privacy & Security > Local Network.\n")
 	}
 
 	for _, name := range agents {
@@ -221,7 +261,7 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	if err := autoRegisterService(exe, dir, stdout, stderr); err != nil {
+	if err := autoRegisterService(daemonExe, dir, stdout, stderr); err != nil {
 		// 打断了在跑的守护进程且未恢复:上面已打印 error 与恢复命令,
 		// 这里以非零退出,并跳过「state directory / next: pair」这类
 		// 一切正常的收尾行。

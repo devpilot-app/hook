@@ -72,20 +72,47 @@ func (p Paths) TokenPath() string { return filepath.Join(p.Dir, "gateway.token")
 // WALPath 是离线队列路径。
 func (p Paths) WALPath() string { return filepath.Join(p.Dir, "queue.wal") }
 
+// DaemonBinDir 是 daemon 稳定副本所在目录。
+//
+// 刻意放在 ~/.local/share(无空格)而非 Application Support(带空格):
+// 这个路径会被原样嵌进各 agent 的 hooks 命令,而多处安装判定靠 substring
+// marker(grok 的 owned 文件认「devpilot-hook hook grok」整串)——路径带
+// 空格时 JSON 转义成 devpilot-hook\" hook grok,marker 断裂,自家文件被
+// 误判为外人而拒更新(2026-12-16 本机实测)。install.sh 选 ~/.local/bin
+// 也是同一原因。
+func (p Paths) DaemonBinDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		// 兜底回状态目录(带空格):宁可退化也不失败;上面的 marker 风险
+		// 由调用方的回退提示兜住(复制失败 → 服务指向安装源路径)。
+		return filepath.Join(p.Dir, "bin")
+	}
+	return filepath.Join(home, ".local", "share", "devpilot-hook", "bin")
+}
+
+// DaemonPath 是 daemon 二进制的**稳定真实路径**(状态目录 bin/devpilot-hook)。
+//
+// 为什么必须让 LaunchAgent/systemd 指向这里而不是 Homebrew 符号链接:
+// macOS 本地网络隐私授权按可执行文件**真实路径**记账(2026-12-16 spike
+// E1–E3 实证),而 nehelper 一律把符号链接解析到目标——Caskroom/Cellar
+// 的版本目录每个版本都不同,授权必随 brew 升级重弹;指向真实文件的固定
+// 路径原地升级(rename/覆写均验证)则授权跟路径走,不再弹。
+func (p Paths) DaemonPath() string { return filepath.Join(p.DaemonBinDir(), "devpilot-hook") }
+
 // Config 是 daemon 的可持久化配置。
 type Config struct {
-	DaemonID          string   `json:"daemon_id"`
-	DaemonCredential  string   `json:"daemon_credential,omitempty"`
-	RelayURL          string   `json:"relay_url,omitempty"`
-	GatewayPort       int      `json:"gateway_port"`
-	ApprovalTimeout   int      `json:"approval_timeout_seconds"`
-	ToolEventInterval int      `json:"tool_event_interval_seconds"`
-	ApprovalMode      string   `json:"approval_mode"`
+	DaemonID          string `json:"daemon_id"`
+	DaemonCredential  string `json:"daemon_credential,omitempty"`
+	RelayURL          string `json:"relay_url,omitempty"`
+	GatewayPort       int    `json:"gateway_port"`
+	ApprovalTimeout   int    `json:"approval_timeout_seconds"`
+	ToolEventInterval int    `json:"tool_event_interval_seconds"`
+	ApprovalMode      string `json:"approval_mode"`
 	// DisableAnswerQuestions 关闭 AskUserQuestion 的手机作答拦截。缺省
 	// false = 拦截开启（选项作答默认可用）；纯粹守在终端前的用户可显式
 	// 置 true 回到「终端原生问答」行为。反向布尔：bool 零值语义天然兼容
 	// 旧配置文件（缺键 = 开）。
-	DisableAnswerQuestions bool     `json:"disable_answer_questions,omitempty"`
+	DisableAnswerQuestions bool `json:"disable_answer_questions,omitempty"`
 	// SSHPort 是本机 sshd 的端口（P2P 直连流管道的唯一转发目标）。
 	// 缺省 22；非标部署（改过 sshd_config 的 Port）才需要写。
 	SSHPort int `json:"ssh_port,omitempty"`
@@ -93,8 +120,14 @@ type Config struct {
 	// 反向布尔：零值语义天然兼容旧配置文件（缺键 = 开）。直连只在已配对
 	// （relay 可用）时才有意义，未配对时引擎本就不启动。
 	DisableDirect bool `json:"disable_direct,omitempty"`
-	Agents        []string `json:"agents"`
-	CreatedAt     int64    `json:"created_at"`
+	// DaemonSourcePath 是上次 install 复制进稳定副本时用的**安装源真实
+	// 路径**(brew 符号链接会被解析成 Caskroom 目标)。serve 的换代 watcher
+	// 只盯这个路径——不记录的话,固定前缀候选(/opt/homebrew 等)会在
+	// 「brew 与 install.sh 并存」的机器上互相劫持对方当源。空 = 老版本
+	// install 写的配置,watcher 回退候选探测。
+	DaemonSourcePath string   `json:"daemon_source_path,omitempty"`
+	Agents           []string `json:"agents"`
+	CreatedAt        int64    `json:"created_at"`
 }
 
 // Default 返回一份可直接使用的默认配置。

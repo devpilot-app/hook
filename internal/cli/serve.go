@@ -21,6 +21,7 @@ import (
 	directengine "github.com/devpilot-app/hook/internal/direct"
 	"github.com/devpilot-app/hook/internal/event"
 	"github.com/devpilot-app/hook/internal/gateway"
+	"github.com/devpilot-app/hook/internal/localnet"
 	"github.com/devpilot-app/hook/internal/queue"
 	"github.com/devpilot-app/hook/internal/relayclient"
 )
@@ -152,6 +153,15 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// macOS 本地网络隐私授权:serve 是长驻进程,启动时主动触发系统弹窗
+	// (TN3179 手法:对链路本地地址 UDP connect,不产生流量)。install 收尾
+	// 会自动拉起 serve,弹窗因此出现在安装现场而不是第一次打洞时;已允许/
+	// 已拒绝的身份系统不弹,等价于每身份最多一次。DisableDirect 时 daemon
+	// 永不做局域网操作,不打扰用户。
+	if !cfg.DisableDirect {
+		go localnet.RequestOnStart(ctx, logger)
+	}
+
 	go janitor(ctx, reg, gw, callsTTL)
 
 	// 二进制自愈:磁盘上的可执行文件被升级替换时主动退出(非零码),交给
@@ -159,6 +169,13 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	// 这道自愈 daemon 会一直跑旧版本。
 	healed := make(chan struct{}, 1)
 	go watchBinaryChange(ctx, serveExecutablePath(), logger, healed)
+
+	// daemon 稳定副本的换代通道:plist 指向 Paths.DaemonPath() 后,自身
+	// 文件无人改写(binaryheal 退化为保险),升级检测改盯「安装源」
+	// (config 记录的上次源路径优先,候选探测兜底),有新字节先原子覆写
+	// 稳定副本再退出——launchd 同路径重启,本地网络授权跟路径走不重弹
+	// (2026-12-16 spike E1–E3)。
+	go watchDaemonSource(ctx, paths, cfg.DaemonSourcePath, serveExecutablePath(), logger, healed)
 
 	// 云元数据公网 IP 探测(仅云服务器;darwin 平台闸直接返回)。后台跑:
 	// 审批路径的 HostInfo.Get 只读缓存,永不等待网络。

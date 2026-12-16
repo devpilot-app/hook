@@ -63,6 +63,16 @@ devpilot-hook doctor             # checks config, hooks, gateway, relay and queu
 devpilot-hook serve              # runs in the foreground; the service manager runs it too
 ```
 
+> **macOS Local Network permission:** right after `devpilot-hook install`,
+> macOS shows a Local Network prompt for the daemon — choose **Allow**.
+> Direct Link (hole punching from your iPhone when it is on the same Wi-Fi)
+> needs it; until allowed, the daemon's LAN traffic is silently dropped and
+> the prompt appears mid-connection instead of at install time. Missed it?
+> System Settings > Privacy & Security > Local Network. The daemon keeps
+> its upgrade channel on a stable path, so later `brew upgrade`s keep the
+> grant — `devpilot-hook doctor` reports the current state on the
+> `localnet` line.
+
 The `pair` address fallback chain: `--relay` > `relay_url` in config.json > official hosted relay (`config.DefaultRelayURL`). Scan the terminal QR code with the DevPilot iOS app to pair (payload is `devpilot://pair?v=1&relay=…&code=…`), or type the pairing code manually; `--no-qr` disables the QR code. `unpair` best-effort calls the relay's revoke endpoint to cascade-delete cloud data; failure (offline / older relay) does not affect local unbinding.
 
 `uninstall` removes only its own hook entries and auto-start config; `--purge` wipes the state directory.
@@ -172,9 +182,26 @@ GOWORK=off go mod tidy
 git tag vX.Y.Z && git push origin vX.Y.Z
 ```
 
-GoReleaser needs one extra secret: `HOMEBREW_TAP_TOKEN` (pushes the cask to
-`devpilot-app/homebrew-devpilot`). Grant that token `Contents: Read and write`
-on the tap repository.
+GoReleaser needs these repository secrets (already configured):
+
+- `HOMEBREW_TAP_TOKEN` — pushes the cask to `devpilot-app/homebrew-devpilot`
+  (grant `Contents: Read and write` on the tap repository).
+- `APPLE_DEVID_APPLICATION_P12_BASE64` / `APPLE_DEVID_APPLICATION_P12_PASSWORD` —
+  a dedicated Developer ID Application certificate (team `D8N2Q2WZ86`), imported
+  into a temporary keychain by the release workflow. darwin release binaries are
+  codesigned with `--identifier com.twotwoba.devpilot-hook` (see
+  `Scripts/codesign-darwin.sh`); the identity hash lives in
+  `.github/workflows/release.yml` as `APPLE_DEVID_IDENTITY`.
+
+Notes on the certificate pipeline:
+
+- The p12 **must** be exported with legacy algorithms
+  (`openssl pkcs12 -export -legacy …`): macOS `security import` rejects
+  OpenSSL 3.x defaults (SHA256 MAC / PBKDF2).
+- Signing is hygiene (firewall attribution, TN3179 build-time guidance), not
+  the fix for the Local Network re-prompt — that is the daemon stable-path
+  mechanism (`internal/cli/daemoncopy.go`). Rotating the certificate does not
+  re-prompt anyone for Local Network; it changes the firewall label only.
 
 Releases are non-draft: the cask manifest references release assets, and
 external downloads would 404 while a release is a draft.

@@ -28,6 +28,14 @@ builds:
       - -trimpath
     ldflags:
       - -s -w -X github.com/devpilot-app/hook/internal/cli.Version={{ .Version }}
+    hooks:
+      post:
+        # darwin 产物 Developer ID 签名(卫生工程:防火墙署名/TN3179 构建期
+        # 建议;本地网络授权的止弹靠 daemon 稳定副本,不靠签名——见
+        # Scripts/codesign-darwin.sh 头注与 internal/cli/daemoncopy.go)。
+        # APPLE_DEVID_IDENTITY 未设置(本地 snapshot/未配证书)时脚本自动
+        # 跳过;脚本自己判 Mach-O,Linux 产物原样放行。
+        - ./Scripts/codesign-darwin.sh "{{ .Path }}"
 
 archives:
   - id: default
@@ -52,6 +60,13 @@ homebrew_casks:
     description: DevPilot hook daemon for coding agents (Claude Code, Codex, OpenCode, Gemini, Grok, Antigravity, Hermes, Pi)
     binaries:
       - devpilot-hook
+    # macOS 本地网络授权(2026-12-16 spike):daemon 二进制走状态目录下的
+    # 稳定真实路径,升级不再重弹;首次安装后系统会弹一次,这里把话说在前头。
+    caveats: |-
+      After `devpilot-hook install`, macOS will show a Local Network permission
+      prompt for the devpilot-hook daemon — choose "Allow". Direct Link
+      (reaching this Mac from your iPhone on the same Wi-Fi) needs it.
+      Missed the prompt? System Settings > Privacy & Security > Local Network.
     hooks:
       post:
         # install_steps（GoReleaser v2.19+ 新字段）生成 postflight_steps stanza；

@@ -9,7 +9,10 @@ permissions:
 
 jobs:
   goreleaser:
-    runs-on: ubuntu-latest
+    # darwin 产物要 codesign:macos runner(自带 WWDR 中间证书与 codesign);
+    # GoReleaser 在 macOS 上照常交叉编译 linux 目标(CGO_ENABLED=0 + -trimpath
+    # 下产物与构建主机无关)。
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,9 +23,21 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # 发布前先确保依赖可拉取：DevPilot-APNS 必须已有对应 tag。
+      # hook 依赖 DevPilot-APNS 的 tag,发布前先确保可拉取。
       - name: Verify dependencies
         run: go mod download
+
+      # 专用 Developer ID Application 证书(hook 专用,与另一个 macOS app 的
+      # 证书隔离吊销风险;同团队 D8N2Q2WZ86)。临时 keychain 由 action 创建
+      # 并配好 partition-list,签名无需 GUI 交互。p12 必须是 legacy 算法形态
+      # (openssl pkcs12 -export -legacy):macOS 的 security import 不认
+      # OpenSSL 3.x 默认算法(SHA256 MAC/PBKDF2),2026-12-17 本机实证。
+      - name: Import Developer ID certificate
+        uses: apple-actions/import-codesign-certs@v3
+        with:
+          create-keychain: true
+          p12-file-base64: ${{ secrets.APPLE_DEVID_APPLICATION_P12_BASE64 }}
+          p12-password: ${{ secrets.APPLE_DEVID_APPLICATION_P12_PASSWORD }}
 
       - uses: goreleaser/goreleaser-action@v6
         with:
@@ -31,3 +46,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          # 签名身份用证书 SHA-1:本地与 CI 可能并存两张同名证书
+          # (CN 都是 "Developer ID Application: kai yuan (D8N2Q2WZ86)"),
+          # 名字会撞,哈希唯一。脚本见 Scripts/codesign-darwin.sh。
+          APPLE_DEVID_IDENTITY: A168594C33B141A5C3DB7AF91DFA342B97A11A51

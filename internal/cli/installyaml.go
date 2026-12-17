@@ -171,8 +171,11 @@ func isHermesOurEntry(item *yaml.Node, agentName string) bool {
 	for i := 0; i+1 < len(item.Content); i += 2 {
 		k, v := item.Content[i], item.Content[i+1]
 		if k.Value == "command" && v.Kind == yaml.ScalarNode {
+			// 路径带空格时命令带引号,marker 整串被引号切断——归一化后再认
+			// (与 install.go 的 normalizeMarkerText 同因同法)。
+			normalized := normalizeMarkerText([]byte(v.Value))
 			for _, m := range entryMarkers(agentName) {
-				if bytes.Contains([]byte(v.Value), []byte(m)) {
+				if bytes.Contains(normalized, []byte(m)) {
 					return true
 				}
 			}

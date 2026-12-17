@@ -458,7 +458,24 @@ func renderEntry(prof agent.Profile, ev agent.EventSpec, command string, timeout
 // (普通安装 / --gate 闸门安装)即认——条目把命令串原样写进 JSON,嵌套
 // 形状无关。
 func isOurEntry(raw json.RawMessage, agentName string) bool {
-	return containsAnyMarker(raw, agentName)
+	return containsAnyMarker(normalizeMarkerText(raw), agentName)
+}
+
+// normalizeMarkerText 剥掉 JSON 转义层面的 `\` 与 `"`。安装路径带空格时,
+// hook 命令必须带引号,序列化成 `\"path\" hook claude`——整串 marker
+// (`devpilot-hook hook claude`)被 `\" ` 切断,自家旧条目认不出来,换路径
+// 就孤儿化累积(2026-12-17 本机实机:102 条僵尸条目,Claude 每次 Stop 都
+// 报 hook failed)。剥掉这两个字符后转义形态归一,新旧条目都能识别。
+// 这两个字符不出现在 marker 串本身,剥离不产生误匹配。
+func normalizeMarkerText(raw []byte) []byte {
+	out := make([]byte, 0, len(raw))
+	for _, c := range raw {
+		if c == '\\' || c == '"' {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 // findStableExecutable 优先返回不在版本目录里的稳定路径。

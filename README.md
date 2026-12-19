@@ -58,7 +58,7 @@ On Linux you can also grab `.deb` / `.rpm` / `.tar.gz` from Releases directly.
 ```bash
 devpilot-hook install            # auto-detects installed agent CLIs and writes their hooks (override with --agent claude,codex,opencode,gemini,grok,antigravity,hermes,pi) and registers launchd / systemd user auto-start (skipped with a hint in containers/CI; manual fallback: devpilot-hook service install)
 devpilot-hook pair               # defaults to the official hosted relay relay.devpilot.app; prints a QR code + pairing code in the terminal
-devpilot-hook pair --relay https://relay.example.com   # explicit relay for self-hosting (dual track)
+devpilot-hook pair --relay https://relay.example.com   # target a self-hosted relay (see the pairing note below; saved to config.json)
 devpilot-hook doctor             # checks config, hooks, gateway, relay and queue
 devpilot-hook serve              # runs in the foreground; the service manager runs it too
 ```
@@ -73,7 +73,7 @@ devpilot-hook serve              # runs in the foreground; the service manager r
 > grant — `devpilot-hook doctor` reports the current state on the
 > `localnet` line.
 
-The `pair` address fallback chain: `--relay` > `relay_url` in config.json > official hosted relay (`config.DefaultRelayURL`). Scan the terminal QR code with the DevPilot iOS app to pair (payload is `devpilot://pair?v=1&relay=…&code=…`), or type the pairing code manually; `--no-qr` disables the QR code. `unpair` best-effort calls the relay's revoke endpoint to cascade-delete cloud data; failure (offline / older relay) does not affect local unbinding.
+The `pair` address fallback chain: `--relay` > `relay_url` in config.json > official hosted relay (`config.DefaultRelayURL`). Scan the terminal QR code with the DevPilot iOS app to pair (payload is `devpilot://pair?v=1&relay=…&code=…`), or type the pairing code manually; `--no-qr` disables the QR code. **The published app pairs only with the official hosted relay**: APNs provider tokens are team-scoped, so a self-hosted relay cannot push to the App Store app's topic, and the app rejects non-official relay URLs at pairing time. `--relay` exists for auditing, research, and serving your **own** client builds (built under your own Apple team with its own `.p8`). The chosen address is saved to `relay_url` in config.json, so returning to the hosted relay needs the explicit `devpilot-hook pair --relay https://relay.devpilot.app`. `unpair` best-effort calls the relay's revoke endpoint to cascade-delete cloud data; failure (offline / older relay) does not affect local unbinding.
 
 `uninstall` removes only its own hook entries and auto-start config; `--purge` wipes the state directory.
 
